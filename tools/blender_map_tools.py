@@ -27,7 +27,7 @@ import numpy as np
 from bpy_extras import view3d_utils
 from mathutils import Matrix, Vector
 
-SCRIPT = Path(__file__).resolve()
+SCRIPT = Path(__file__).resolve() if "__file__" in globals() else Path(r"C:\Users\40727\Desktop\3d\dayz_map-main\tools\blender_map_tools.py")
 ROOT = SCRIPT.parent.parent
 LIBRARY_NAME = "GTA V (generator)"
 GROUND = "Teren"
@@ -75,19 +75,66 @@ def local_box(obj):
             Vector(tuple(max(c[i] for c in corners) for i in range(3))))
 
 
+def _is_terrain_only(obj) -> bool:
+    """Doar placile de teren sculptabile (teren_* / colectia Teren), FARA strazi si cvartale."""
+    if obj.type != "MESH" or not obj.visible_get():
+        return False
+    if obj.get("harta_tip") == "teren":
+        return True
+    if obj.name.lower().startswith("teren"):
+        return True
+    for c in obj.users_collection:
+        if c.name.lower() == "teren":
+            return True
+    return False
+
+
+def _is_road_or_block(obj) -> bool:
+    """Strazi, trotuare, intersectii, marcaje si cvartale (care trebuie sa urmeze relieful sculptat)."""
+    if obj.type != "MESH" or not obj.visible_get() or _is_terrain_only(obj):
+        return False
+    low = obj.name.lower()
+    if any(k in low for k in ("pod", "pilon", "rampa", "balustrada", "tunel")):
+        return False
+    if obj.get("harta_tip") == "strada":
+        return True
+    if low.startswith(("cvartal_", "strada", "intersectie", "trotuar", "bordura", "marcaj", "pata_", "uzura_", "plaja_")):
+        return True
+    for c in obj.users_collection:
+        if c.name.lower() == "strazi":
+            return True
+    return False
+
+
+def _is_ground_obj(obj) -> bool:
+    return _is_terrain_only(obj) or _is_road_or_block(obj)
+
+
 def is_placeable(obj) -> bool:
-    """Obiectele pe care le asezi (cladiri, props, modele proprii); nu terenul, liniile sau reperele."""
-    return obj.type in FX.MESH_TYPES and obj.get("harta_tip") not in ("teren", "linie", "strada")
+    """Obiectele pe care le asezi (cladiri, props, modele proprii); nu terenul, liniile, apa sau strazile."""
+    if obj.type not in FX.MESH_TYPES:
+        return False
+    if obj.get("harta_tip") in ("teren", "linie", "strada", "apa"):
+        return False
+    low = obj.name.lower()
+    if low.startswith(("teren", "cvartal_", "strada", "intersectie", "trotuar", "bordura", "marcaj",
+                       "apa_", "bazin_", "plaja_", "camp_", "padure_", "chei_", "pata_", "uzura_")):
+        return False
+    for c in obj.users_collection:
+        if c.name.lower() in ("teren", "strazi", "apa", "linii"):
+            return False
+    return True
 
 
 class Ground:
-    """Terenul (placile din colectia Teren si strazile) pentru aflarea cotei solului intr-un punct."""
+    """Terenul (si optional strazile/cvartalele) pentru aflarea cotei solului intr-un punct."""
 
-    def __init__(self, context):
+    def __init__(self, context, terrain_only=False):
         self.depsgraph = context.evaluated_depsgraph_get()
         self.items = []
+        pred = _is_terrain_only if terrain_only else _is_ground_obj
         for obj in context.scene.objects:
-            if obj.type != "MESH" or obj.get("harta_tip") not in ("teren", "strada") or not obj.visible_get():
+            if not pred(obj):
                 continue
             corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
             self.items.append((obj, obj.matrix_world.inverted(), min(c.x for c in corners),
@@ -127,11 +174,11 @@ def drop_to_ground(objs, ground) -> int:
             continue
         height = max(hi.z - lo.z, 0.01)
         if FX.classify(obj) == "gta" and lo.z > -0.35 * height:
-            dz = max(hits) - mw.translation.z
+            dz = min(hits) - mw.translation.z - 0.12
         else:
-            # model propriu, sau model GTA cu originea la mijloc: baza pe sol
+            # model propriu, sau model GTA cu originea la mijloc: baza pe punctul cel mai de jos al solului
             bottom = min((mw @ Vector((x, y, lo.z))).z for x in (lo.x, hi.x) for y in (lo.y, hi.y))
-            dz = min(hits) - bottom
+            dz = min(hits) - bottom - 0.12
         new = mw.copy()
         new.translation.z += dz
         obj.matrix_world = new
@@ -272,6 +319,12 @@ class HartaSettings(bpy.types.PropertyGroup):
     random_scale: bpy.props.FloatProperty(name="Marime variabila", default=0.1, min=0.0, max=0.5,
                                           subtype="FACTOR", description="Cat de mult variaza marimea copiilor")
     seed: bpy.props.IntProperty(name="Seed", default=1, min=0)
+    tex_family: bpy.props.EnumProperty(name="Categorie", items=lambda self, ctx: _gta_tex_family_items())
+    tex_search: bpy.props.StringProperty(name="Cauta", default="")
+    tex_scale: bpy.props.FloatProperty(name="Scala UV", default=1.0, min=0.1, max=10.0, step=10,
+                                       description="Multiplicator de repetare a texturii (1.0 = normal)")
+    chunk_size: bpy.props.FloatProperty(name="Marime chunk", default=450.0, min=150.0, max=1200.0, step=5000,
+                                        subtype="DISTANCE", description="Latimea unui chunk in metri (400-500 m recomandat)")
 
 
 class HARTA_OT_new_map(bpy.types.Operator):
@@ -348,6 +401,271 @@ class HARTA_OT_drop(bpy.types.Operator):
             return {"CANCELLED"}
         moved = drop_to_ground(context.selected_objects, ground)
         self.report({"INFO"}, f"{moved} obiecte asezate pe sol")
+        return {"FINISHED"}
+
+
+def _conform_roads_to_terrain(context, terrain) -> int:
+    """Proiecteaza varfurile strazilor, trotuarelor si cvartalelor direct pe relieful sculptat (Teren)."""
+    updated = 0
+    for obj in context.scene.objects:
+        if not _is_road_or_block(obj):
+            continue
+        me = obj.data
+        if not me or not me.vertices:
+            continue
+        mw = obj.matrix_world
+        inv = mw.inverted()
+        low = obj.name.lower()
+        if low.startswith("cvartal_"):
+            fixed_off = 0.12
+        elif any(k in low for k in ("marcaj", "pata_", "uzura_", "zebra")):
+            fixed_off = 0.06
+        elif low.startswith(("trotuar", "bordura")):
+            fixed_off = 0.16
+        else:
+            fixed_off = None
+
+        changed = False
+        # pastram inaltimea relativa a fiecarui varf (ex. trotuar +0.15 m vs asfalt 0.0 m)
+        orig_offs = obj.get("_harta_voff")
+        if orig_offs is None or len(orig_offs) != len(me.vertices):
+            if fixed_off is not None:
+                offs = [fixed_off] * len(me.vertices)
+            else:
+                # pe terenul initial: asfalt ~0.0, bordura/trotuar ~0.15; limitam intre 0.02 si 0.35
+                offs = []
+                for v in me.vertices:
+                    wz = (mw @ v.co).z
+                    offs.append(max(0.03, min(0.35, wz)) if -0.15 <= wz <= 0.45 else 0.04)
+            try:
+                obj["_harta_voff"] = offs
+            except Exception:
+                pass
+        else:
+            offs = list(orig_offs)
+
+        for i, v in enumerate(me.vertices):
+            wp = mw @ v.co
+            tz = terrain.z(wp.x, wp.y)
+            if tz is None:
+                continue
+            target_z = tz + offs[i]
+            if abs(target_z - wp.z) > 1e-4:
+                wp.z = target_z
+                v.co = inv @ wp
+                changed = True
+        if changed:
+            me.update()
+            updated += 1
+
+    # Pasul 2: coboram varfurile din Teren care sunt sub strazi/intersectii/trotuare cu 0.35 m
+    # ca sa nu mai iasa iarba prin mijlocul asfaltului pe dealuri curbate!
+    context.view_layer.update()
+    roads_only = Ground(context, terrain_only=False)
+    # pastram in roads_only DOAR strazile/trotuarele/intersectiile (nu terenul si nu cvartalele)
+    road_items = [it for it in roads_only.items if _is_road_or_block(it[0]) and not it[0].name.lower().startswith("cvartal_")]
+    if road_items:
+        roads_only.items = road_items
+        for tobj in context.scene.objects:
+            if not _is_terrain_only(tobj) or not tobj.data or not tobj.data.vertices:
+                continue
+            mw = tobj.matrix_world
+            inv = mw.inverted()
+            t_changed = False
+            for v in tobj.data.vertices:
+                wp = mw @ v.co
+                rz = roads_only.z(wp.x, wp.y)
+                if rz is not None and wp.z > rz - 0.35:
+                    wp.z = rz - 0.35
+                    v.co = inv @ wp
+                    t_changed = True
+            if t_changed:
+                tobj.data.update()
+    return updated
+
+
+class HARTA_OT_drop_all(bpy.types.Operator):
+    bl_idname = "harta.drop_all"
+    bl_label = "Lipeste TOT orasul pe relief"
+    bl_description = ("Muleaza strazile si cvartalele pe relieful sculptat din Teren, apoi ridica/coboara "
+                      "toate cladirile si props-urile ca sa stea lipite de sol")
+    bl_options = {"REGISTER", "UNDO"}
+    only_buildings: bpy.props.BoolProperty(name="Doar cladiri", default=False)
+    conform_roads: bpy.props.BoolProperty(name="Muleaza si strazile / cvartalele", default=True)
+
+    def execute(self, context):
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        terrain = Ground(context, terrain_only=True)
+        roads_n = 0
+        if self.conform_roads and terrain:
+            roads_n = _conform_roads_to_terrain(context, terrain)
+            context.view_layer.update()
+
+        ground = Ground(context, terrain_only=(not self.conform_roads and bool(terrain)))
+        if not ground:
+            self.report({"WARNING"}, "Nu am gasit niciun mesh de teren vizibil")
+            return {"CANCELLED"}
+        targets = []
+        for obj in context.scene.objects:
+            if not obj.visible_get() or not is_placeable(obj):
+                continue
+            if self.only_buildings:
+                in_bld = any(c.name.lower() in ("cladiri", "buildings", "obiecte din joc") for c in obj.users_collection)
+                if not in_bld:
+                    continue
+            targets.append(obj)
+        moved = drop_to_ground(targets, ground) if targets else 0
+        if self.conform_roads:
+            self.report({"INFO"}, f"Gata! {roads_n} strazi/cvartale mulate + {moved} cladiri/obiecte asezate pe relief!")
+        else:
+            self.report({"INFO"}, f"{moved} cladiri/obiecte asezate pe relief!")
+        return {"FINISHED"}
+
+
+def _foundation_material():
+    """Material de beton GTA V pentru fundatii (cu fallback la Principled BSDF gri beton)."""
+    mat = bpy.data.materials.get("harta_fundatie_beton")
+    if mat is not None:
+        return mat
+    try:
+        _, dds_map = _load_gta_palette()
+        for key in ("im_conc_wall_01", "im_concrete_01", "cs_rsn_sl_conc_01", "city_rh_ch02_conc_01"):
+            if key in dds_map:
+                m = _get_or_make_gta_mat(key, dds_map[key], 1.0)
+                m.name = "harta_fundatie_beton"
+                return m
+        # orice textura de beton disponibila in paleta GTA
+        for k, fp in sorted(dds_map.items()):
+            if ("conc" in k or "beton" in k or "stone" in k) and not k.endswith(("_n", "_nm", "_nrm", "_s")):
+                m = _get_or_make_gta_mat(k, fp, 1.0)
+                m.name = "harta_fundatie_beton"
+                return m
+    except Exception:
+        pass
+    mat = bpy.data.materials.new("harta_fundatie_beton")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    if bsdf:
+        bsdf.inputs["Base Color"].default_value = (0.36, 0.35, 0.33, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.88
+    return mat
+
+
+class HARTA_OT_foundation(bpy.types.Operator):
+    bl_idname = "harta.foundation"
+    bl_label = "Genereaza fundatie"
+    bl_description = ("Creeaza automat o fundatie de beton sub cladirea/cladirile selectate, "
+                      "care coboara pana in teren pe pante (fara colturi in aer)")
+    bl_options = {"REGISTER", "UNDO"}
+    depth_extra: bpy.props.FloatProperty(name="Adancime in teren", default=1.5, min=0.2, max=25.0, subtype="DISTANCE")
+    inset: bpy.props.FloatProperty(name="Retragere margini", default=0.05, min=-1.0, max=2.0, subtype="DISTANCE")
+    overlap_top: bpy.props.FloatProperty(name="Intrare in cladire", default=0.25, min=0.0, max=2.0, subtype="DISTANCE")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.selected_objects)
+
+    def execute(self, context):
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        ground = Ground(context, terrain_only=False)
+        mat = _foundation_material()
+        created = 0
+        new_objs = []
+        for obj in list(context.selected_objects):
+            if not is_placeable(obj) or obj.get("harta_tip") == "fundatie":
+                continue
+            lo, hi = local_box(obj)
+            # pastram orientarea cladirii in plan XY
+            mw = obj.matrix_world
+            x0, x1 = lo.x + self.inset, hi.x - self.inset
+            y0, y1 = lo.y + self.inset, hi.y - self.inset
+            if x1 <= x0 + 0.2:
+                x0, x1 = lo.x, hi.x
+            if y1 <= y0 + 0.2:
+                y0, y1 = lo.y, hi.y
+            top_pts = [
+                mw @ Vector((x0, y0, lo.z)),
+                mw @ Vector((x1, y0, lo.z)),
+                mw @ Vector((x1, y1, lo.z)),
+                mw @ Vector((x0, y1, lo.z)),
+            ]
+            # masuram cota terenului la colturi, mijloacele laturilor si centru
+            sample_pts = list(top_pts)
+            for i in range(4):
+                sample_pts.append((top_pts[i] + top_pts[(i + 1) % 4]) * 0.5)
+            sample_pts.append(sum(top_pts, Vector()) * 0.25)
+            hits = [z for z in (ground.z(p.x, p.y) for p in sample_pts) if z is not None] if ground else []
+            z_top = min(p.z for p in top_pts) + self.overlap_top
+            z_bot = (min(hits) - self.depth_extra) if hits else (z_top - max(3.0, self.depth_extra + 1.5))
+            if z_bot > z_top - 0.4:
+                z_bot = z_top - 0.8
+
+            cx = sum(p.x for p in top_pts) * 0.25
+            cy = sum(p.y for p in top_pts) * 0.25
+            cz = z_bot
+            # construim mesh-ul centrat in (cx, cy, cz)
+            verts = [
+                (p.x - cx, p.y - cy, z_bot - cz) for p in top_pts
+            ] + [
+                (p.x - cx, p.y - cy, z_top - cz) for p in top_pts
+            ]
+            # 4 fete laterale + capac sus + capac jos (orientate corect spre exterior)
+            # verificam orientarea CCW a top_pts
+            area2 = sum(top_pts[i].x * top_pts[(i + 1) % 4].y - top_pts[(i + 1) % 4].x * top_pts[i].y for i in range(4))
+            if area2 < 0:
+                verts = verts[:4][::-1] + verts[4:][::-1]
+            faces = [
+                (0, 1, 5, 4),
+                (1, 2, 6, 5),
+                (2, 3, 7, 6),
+                (3, 0, 4, 7),
+                (4, 5, 6, 7),
+                (3, 2, 1, 0),
+            ]
+
+            fname = f"fundatie_{obj.name}"
+            old = bpy.data.objects.get(fname)
+            if old is not None:
+                bpy.data.objects.remove(old, do_unlink=True)
+
+            me = bpy.data.meshes.new(fname)
+            me.from_pydata(verts, [], faces)
+            me.materials.append(mat)
+
+            # UV-uri curate pe metru (1 repetare la 4 m) ca textura de beton sa nu fie intinsa
+            uv_layer = me.uv_layers.new(name="UVMap 0")
+            scale_uv = 4.0
+            for poly in me.polygons:
+                vs = [Vector(verts[vi]) for vi in poly.vertices]
+                if abs(poly.normal.z) > 0.7:
+                    for li, vco in zip(poly.loop_indices, vs):
+                        uv_layer.data[li].uv = (vco.x / scale_uv, vco.y / scale_uv)
+                else:
+                    edge_len = (vs[1] - vs[0]).length
+                    h = z_top - z_bot
+                    coords = [(0.0, 0.0), (edge_len / scale_uv, 0.0),
+                              (edge_len / scale_uv, h / scale_uv), (0.0, h / scale_uv)]
+                    for li, uv_co in zip(poly.loop_indices, coords):
+                        uv_layer.data[li].uv = uv_co
+
+            col_attr = me.color_attributes.new(name="Color 1", type="BYTE_COLOR", domain="CORNER")
+            col_attr.data.foreach_set("color_srgb", np.ones(len(me.loops) * 4, dtype=np.float32))
+            me.update()
+
+            fobj = bpy.data.objects.new(fname, me)
+            fobj.location = (cx, cy, cz)
+            fobj["harta_tip"] = "fundatie"
+            target_col = obj.users_collection[0] if obj.users_collection else ensure_collection(context, "Fundatii")
+            target_col.objects.link(fobj)
+            new_objs.append(fobj)
+            created += 1
+
+        if not created:
+            self.report({"WARNING"}, "Selecteaza una sau mai multe cladiri (nu terenul sau o fundatie)")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Generat {created} fundatie/fundatii de beton!")
         return {"FINISHED"}
 
 
@@ -656,9 +974,15 @@ class HARTA_PT_main(bpy.types.Panel):
         s = context.scene.harta
 
         box = layout.box()
-        box.label(text="1. Terenul", icon="WORLD")
-        if any(o.get("harta_tip") == "teren" for o in context.scene.objects):
-            box.label(text="Terenul exista (colectia Teren)")
+        box.label(text="1. Terenul & Relief", icon="WORLD")
+        if any(_is_ground_obj(o) for o in context.scene.objects):
+            box.label(text="Dupa ce sculptezi Teren:")
+            op1 = box.operator("harta.drop_all", text="Muleaza TOT (strazi + cladiri)", icon="SNAP_FACE")
+            op1.only_buildings = False
+            op1.conform_roads = True
+            op2 = box.operator("harta.drop_all", text="Doar cladirile pe teren", icon="HOME")
+            op2.only_buildings = True
+            op2.conform_roads = False
         else:
             col = box.column(align=True)
             col.prop(s, "center")
@@ -678,6 +1002,7 @@ class HARTA_PT_main(bpy.types.Panel):
             box.label(text=f"{obj.name}: {d.x:.1f} x {d.y:.1f} x {d.z:.1f} m ({text})")
         row = box.row(align=True)
         row.operator("harta.drop", text="Pune pe sol (J)", icon="TRIA_DOWN")
+        box.operator("harta.foundation", text="Genereaza fundatie", icon="MESH_CUBE")
         row = box.row(align=True)
         row.operator("harta.rotate90", text="90 stanga", icon="LOOP_BACK").direction = 1
         row.operator("harta.rotate90", text="90 dreapta", icon="LOOP_FORWARDS").direction = -1
@@ -705,6 +1030,428 @@ class HARTA_PT_main(bpy.types.Panel):
         row = box.row(align=True)
         row.operator("harta.tool", text="Rigla", icon="DRIVER_DISTANCE").tool = "builtin.measure"
         row.operator("harta.tool", text="Selectie", icon="RESTRICT_SELECT_OFF").tool = "builtin.select_box"
+
+
+# ------------------------------------------------------------------------------------------ texturi GTA 1-click
+
+_GTA_PAL_CACHE = None
+_GTA_FAM_ENUM_CACHE = []
+
+
+def _load_gta_palette():
+    global _GTA_PAL_CACHE
+    if _GTA_PAL_CACHE is not None:
+        return _GTA_PAL_CACHE
+    import json
+    lib_dirs = [
+        ROOT / "output" / "gta_asset_library",
+        ROOT / "output" / "paleta_tmp",
+    ]
+    pal_paths = [
+        Path(r"C:\FXServer\server-data\resources\[gta_bucuresti]\mapeditor\paleta.json"),
+        ROOT / "output" / "paleta.json",
+    ]
+    # indexeaza toate .dds locale (lowercase -> Path)
+    dds_map = {}
+    for d in lib_dirs:
+        if d.is_dir():
+            for p in d.glob("*.dds"):
+                dds_map.setdefault(p.stem.lower(), p)
+    fams = []
+    pal_file = next((p for p in pal_paths if p.is_file()), None)
+    if pal_file:
+        try:
+            data = json.loads(pal_file.read_text(encoding="utf-8"))
+            for fam in data.get("familii", []):
+                items = []
+                for t in fam.get("texturi", []):
+                    tn = str(t.get("tex", ""))
+                    fp = dds_map.get(tn.lower())
+                    if fp:
+                        items.append((tn, fp, float(t.get("scala", 4.0) or 4.0)))
+                if items:
+                    fams.append((fam.get("id", "alt"), fam.get("nume", fam.get("id", "Alte")), items))
+        except Exception:
+            pass
+    # fallback: toate .dds din gta_asset_library daca nu s-a gasit paleta
+    if not fams and dds_map:
+        all_items = [(k, v, 4.0) for k, v in sorted(dds_map.items()) if not k.endswith(("_n", "_nm", "_nrm", "_s"))][:80]
+        fams.append(("toate", "Biblioteca GTA", all_items))
+    _GTA_PAL_CACHE = (fams, dds_map)
+    return _GTA_PAL_CACHE
+
+
+def _gta_tex_family_items():
+    global _GTA_FAM_ENUM_CACHE
+    fams, _ = _load_gta_palette()
+    _GTA_FAM_ENUM_CACHE = [(fid, f"{fname} ({len(it)})", "") for fid, fname, it in fams] or [("none", "Fara texturi", "")]
+    return _GTA_FAM_ENUM_CACHE
+
+
+def _get_or_make_gta_mat(tex_name, dds_path, uv_mul=1.0):
+    mname = f"gta_tex_{tex_name}" if abs(uv_mul - 1.0) < 1e-3 else f"gta_tex_{tex_name}_{uv_mul:.1f}"
+    mat = bpy.data.materials.get(mname)
+    if mat is not None:
+        return mat
+    mat = bpy.data.materials.new(mname)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Roughness"].default_value = 0.82
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    img = bpy.data.images.load(str(dds_path), check_existing=True)
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = img
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (uv_mul, uv_mul, 1.0)
+    nt.links.new(tc.outputs["UV"], mp.inputs["Vector"])
+    nt.links.new(mp.outputs["Vector"], tex.inputs["Vector"])
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+
+    # leaga normal map daca exista langa .dds
+    _, dds_map = _load_gta_palette()
+    for suf in ("_n", "_nm", "_nrm"):
+        np_path = dds_map.get(tex_name.lower() + suf)
+        if np_path:
+            nimg = bpy.data.images.load(str(np_path), check_existing=True)
+            nimg.colorspace_settings.name = "Non-Color"
+            ntex = nt.nodes.new("ShaderNodeTexImage")
+            ntex.image = nimg
+            nmap = nt.nodes.new("ShaderNodeNormalMap")
+            nmap.inputs["Strength"].default_value = 0.65
+            nt.links.new(mp.outputs["Vector"], ntex.inputs["Vector"])
+            nt.links.new(ntex.outputs["Color"], nmap.inputs["Color"])
+            nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+            break
+    return mat
+
+
+class HARTA_OT_apply_gta_tex(bpy.types.Operator):
+    bl_idname = "harta.apply_gta_tex"
+    bl_label = "Aplica textura GTA"
+    bl_options = {"REGISTER", "UNDO"}
+    tex_name: bpy.props.StringProperty()
+    dds_path: bpy.props.StringProperty()
+
+    def execute(self, context):
+        objs = [o for o in context.selected_objects if o.type == "MESH"]
+        if not objs:
+            self.report({"WARNING"}, "Selecteaza cel putin un obiect (ex. un cvartal sau trotuar)")
+            return {"CANCELLED"}
+        mat = _get_or_make_gta_mat(self.tex_name, self.dds_path, context.scene.harta.tex_scale)
+        if context.mode == "EDIT_MESH":
+            import bmesh
+            for o in objs:
+                if mat.name not in o.data.materials:
+                    o.data.materials.append(mat)
+                mi = o.data.materials.find(mat.name)
+                bm = bmesh.from_edit_mesh(o.data)
+                for f in bm.faces:
+                    if f.select:
+                        f.material_index = mi
+                bmesh.update_edit_mesh(o.data)
+        else:
+            for o in objs:
+                if o.data.materials:
+                    o.data.materials[0] = mat
+                else:
+                    o.data.materials.append(mat)
+        self.report({"INFO"}, f"Aplicat {self.tex_name} pe {len(objs)} obiect(e)")
+        return {"FINISHED"}
+
+
+class HARTA_PT_textures(bpy.types.Panel):
+    bl_label = "5. Texturi GTA (1-click)"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Harta"
+    bl_order = 1
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.harta
+        fams, _ = _load_gta_palette()
+        if not fams:
+            layout.label(text="Nu s-au gasit .dds in gta_asset_library", icon="ERROR")
+            return
+        col = layout.column(align=True)
+        col.prop(s, "tex_family", text="")
+        row = col.row(align=True)
+        row.prop(s, "tex_search", text="", icon="VIEWZOOM")
+        row.prop(s, "tex_scale", text="UV")
+
+        cur = next((it for fid, _, it in fams if fid == s.tex_family), fams[0][2])
+        q = s.tex_search.strip().lower()
+        shown = [x for x in cur if not q or q in x[0].lower()][:24]
+        grid = layout.column(align=True)
+        for tname, fp, _ in shown:
+            op = grid.operator("harta.apply_gta_tex", text=tname, icon="TEXTURE")
+            op.tex_name = tname
+            op.dds_path = str(fp)
+        if len(cur) > len(shown):
+            layout.label(text=f"+ inca {len(cur) - len(shown)} (foloseste Cauta)")
+
+
+# ------------------------------------------------------------------------------------------ chunk-uri (harta pe bucati)
+
+def _find_chunks_dir():
+    """Gaseste folderul *_chunks pentru fisierul .blend deschis acum (chunk, MASTER sau harta intreaga)."""
+    if not bpy.data.filepath:
+        return None
+    fp = Path(bpy.data.filepath).resolve()
+    if fp.parent.name.endswith("_chunks") and (fp.parent / "chunks_info.json").is_file():
+        return fp.parent
+    cand = fp.parent / f"{fp.stem}_chunks"
+    if cand.is_dir():
+        return cand
+    stem_clean = fp.stem.replace("_merged", "").replace("_MASTER", "")
+    cand2 = fp.parent / f"{stem_clean}_chunks"
+    if cand2.is_dir():
+        return cand2
+    return None
+
+
+def _chunk_plan_json_path():
+    if not bpy.data.filepath:
+        return None
+    fp = Path(bpy.data.filepath).resolve()
+    stem = fp.stem.replace("_merged", "").replace("_MASTER", "")
+    base_dir = fp.parent.parent if fp.parent.name.endswith("_chunks") else fp.parent
+    cand = base_dir / f"{stem}.json"
+    return cand if cand.is_file() else None
+
+
+def _make_chunk_box_obj(name, slug, x0, y0, x1, y1, z0=-10.0, z1=140.0):
+    cx, cy, cz = (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5
+    hx, hy, hz = max(5.0, (x1 - x0) * 0.5), max(5.0, (y1 - y0) * 0.5), max(5.0, (z1 - z0) * 0.5)
+    verts = [
+        (-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz),
+        (-hx, -hy,  hz), (hx, -hy,  hz), (hx, hy,  hz), (-hx, hy,  hz),
+    ]
+    faces = [(0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+    me = bpy.data.meshes.new(f"ChunkBox_{slug}")
+    me.from_pydata(verts, [], faces)
+    me.update()
+    obj = bpy.data.objects.new(f"ChunkBox_{name}", me)
+    obj.location = (cx, cy, cz)
+    obj.display_type = "WIRE"
+    obj.show_name = True
+    obj.show_in_front = True
+    obj["harta_tip"] = "previzualizare"
+    obj["chunk_id"] = slug
+    obj["chunk_nume"] = name
+    return obj
+
+
+class HARTA_OT_preview_chunks(bpy.types.Operator):
+    bl_idname = "harta.preview_chunks"
+    bl_label = "Previzualizeaza / Editeaza chunk-uri"
+    bl_description = ("Afiseaza cutii wireframe editabile peste harta (din plan.json sau grila auto). "
+                      "Le poti muta cu G si redimensiona cu S+X / S+Y inainte sa imparti harta!")
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        import json
+        # Stergem preview vechi
+        old_col = bpy.data.collections.get("_Chunk_Preview")
+        if old_col is not None:
+            for o in list(old_col.objects):
+                bpy.data.objects.remove(o, do_unlink=True)
+            bpy.data.collections.remove(old_col)
+
+        col = bpy.data.collections.new("_Chunk_Preview")
+        context.scene.collection.children.link(col)
+
+        zones = []
+        pjson = _chunk_plan_json_path()
+        if pjson is not None:
+            try:
+                zones = json.loads(pjson.read_text(encoding="utf-8")).get("chunks") or []
+            except (OSError, ValueError):
+                zones = []
+
+        if not zones:
+            # Generam grila initiala din limitele obiectelor din scena
+            size = float(context.scene.harta.chunk_size)
+            mc = _load_tool("map_chunks")
+            objs = [o for o in context.scene.objects
+                    if o.type not in ("CAMERA", "LIGHT", "SPEAKER") and o.get("harta_tip") != "previzualizare"]
+            if not objs:
+                self.report({"WARNING"}, "Scena nu are obiecte")
+                return {"CANCELLED"}
+            pts = [mc._obj_xy_center(o) for o in objs]
+            min_x, max_x = min(p[0] for p in pts), max(p[0] for p in pts)
+            min_y, max_y = min(p[1] for p in pts), max(p[1] for p in pts)
+            nx = max(1, int(math.ceil((max_x - min_x) / size)))
+            ny = max(1, int(math.ceil((max_y - min_y) / size)))
+            for ix in range(nx):
+                for iy in range(ny):
+                    x0, x1 = min_x + ix * size, min_x + (ix + 1) * size
+                    y0, y1 = min_y + iy * size, min_y + (iy + 1) * size
+                    if any(x0 <= p[0] <= x1 and y0 <= p[1] <= y1 for p in pts):
+                        zones.append({"id": f"{ix}_{iy}", "nume": f"Zona_{ix}_{iy}",
+                                      "x0": round(x0, 1), "y0": round(y0, 1),
+                                      "x1": round(x1, 1), "y1": round(y1, 1)})
+
+        for i, z in enumerate(zones):
+            nm = str(z.get("nume") or z.get("id") or f"Zona_{i+1}")
+            sl = str(z.get("id") or nm)
+            box_o = _make_chunk_box_obj(nm, sl, float(z["x0"]), float(z["y0"]), float(z["x1"]), float(z["y1"]))
+            col.objects.link(box_o)
+        self.report({"INFO"}, f"{len(zones)} cutii de chunk afisate! Muta cu G, redimensioneaza cu S+X / S+Y, apoi Imparte.")
+        return {"FINISHED"}
+
+
+class HARTA_OT_save_chunk_zones(bpy.types.Operator):
+    bl_idname = "harta.save_chunk_zones"
+    bl_label = "Salveaza zonele in browser (.json)"
+    bl_description = "Salveaza cutiile _Chunk_Preview modificate in fisierul .json al orasului ca sa le vezi si in browser"
+
+    def execute(self, context):
+        import json
+        mc = _load_tool("map_chunks")
+        zones = mc.read_preview_boxes_from_scene()
+        if not zones:
+            self.report({"WARNING"}, "Nu exista cutii _Chunk_Preview in scena")
+            return {"CANCELLED"}
+        pjson = _chunk_plan_json_path()
+        if pjson is None:
+            self.report({"WARNING"}, "Nu am gasit fisierul .json al planului langa .blend")
+            return {"CANCELLED"}
+        data = json.loads(pjson.read_text(encoding="utf-8"))
+        palette = ["#38bdf8", "#f59e0b", "#34d399", "#f472b6", "#a78bfa", "#fb7185", "#2dd4bf", "#facc15"]
+        for i, z in enumerate(zones):
+            z["culoare"] = palette[i % len(palette)]
+        data["chunks"] = zones
+        pjson.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+        self.report({"INFO"}, f"Salvat {len(zones)} zone de chunk in {pjson.name} (apasa F5 in browser)!")
+        return {"FINISHED"}
+
+
+class HARTA_OT_clear_chunk_preview(bpy.types.Operator):
+    bl_idname = "harta.clear_chunk_preview"
+    bl_label = "Sterge preview chunk-uri"
+    bl_description = "Ascunde / sterge cutiile wireframe din colectia _Chunk_Preview"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        col = bpy.data.collections.get("_Chunk_Preview")
+        if col is not None:
+            for o in list(col.objects):
+                bpy.data.objects.remove(o, do_unlink=True)
+            bpy.data.collections.remove(col)
+        return {"FINISHED"}
+
+
+class HARTA_OT_split_chunks(bpy.types.Operator):
+    bl_idname = "harta.split_chunks"
+    bl_label = "Imparte harta in chunk-uri"
+    bl_description = ("Imparte harta curenta in fisiere mici chunk_X_Y.blend (editare rapida la 60 FPS) "
+                      "si creeaza <harta>_MASTER.blend care le leaga automat pe toate")
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        import subprocess
+        if not bpy.data.filepath:
+            self.report({"WARNING"}, "Salveaza intai fisierul .blend (Ctrl+S) ca sa stiu unde pun chunk-urile")
+            return {"CANCELLED"}
+        fp = Path(bpy.data.filepath).resolve()
+        if fp.parent.name.endswith("_chunks"):
+            self.report({"WARNING"}, "Esti deja intr-un chunk! Deschide harta intreaga ca s-o imparti.")
+            return {"CANCELLED"}
+        mc = _load_tool("map_chunks")
+        out_dir = fp.parent / f"{fp.stem}_chunks"
+        res = mc.split_current_scene(out_dir, chunk_size=float(context.scene.harta.chunk_size), base_name=fp.stem)
+        # Construim MASTER.blend intr-un Blender rapid in fundal ca sa nu inchidem scena curenta
+        subprocess.run(
+            [bpy.app.binary_path, "-b", "--factory-startup", "-P", str(ROOT / "tools" / "map_chunks.py"), "--",
+             "--master", str(out_dir), "--out", str(res["master_path"])],
+            capture_output=True, text=True, check=False,
+        )
+        subprocess.Popen(["explorer.exe", str(out_dir)])
+        self.report({"INFO"}, f"Gata! {res['count']} chunk-uri + {Path(res['master_path']).name} in {out_dir.name}/")
+        return {"FINISHED"}
+
+
+class HARTA_OT_merge_chunks(bpy.types.Operator):
+    bl_idname = "harta.merge_chunks"
+    bl_label = "Reuneste chunk-urile (pt. Export)"
+    bl_description = ("Salveaza chunk-ul curent si reuneste toate chunk-urile modificate intr-un singur "
+                      "<harta>_merged.blend gata de export in FiveM din browser")
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        import subprocess
+        cdir = _find_chunks_dir()
+        if not cdir:
+            self.report({"WARNING"}, "Nu am gasit niciun folder *_chunks langa fisierul curent")
+            return {"CANCELLED"}
+        if bpy.data.filepath and Path(bpy.data.filepath).stem.startswith("chunk_"):
+            bpy.ops.wm.save_mainfile()
+        base = cdir.name[:-len("_chunks")] if cdir.name.endswith("_chunks") else cdir.name
+        out_blend = cdir.parent / f"{base}_merged.blend"
+        proc = subprocess.run(
+            [bpy.app.binary_path, "-b", "--factory-startup", "-P", str(ROOT / "tools" / "map_chunks.py"), "--",
+             "--merge", str(cdir), "--out", str(out_blend)],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0 or not out_blend.is_file():
+            self.report({"ERROR"}, "Reunirea chunk-urilor a esuat (vezi consola Blender)")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Reunit in {out_blend.name}! Acum il poti alege in browser la Export -> Din Blender (.blend)")
+        return {"FINISHED"}
+
+
+class HARTA_OT_open_chunks_dir(bpy.types.Operator):
+    bl_idname = "harta.open_chunks_dir"
+    bl_label = "Deschide folderul chunk-uri"
+    bl_description = "Deschide folderul cu chunk_X_Y.blend si MASTER.blend in Windows Explorer"
+
+    def execute(self, context):
+        import subprocess
+        cdir = _find_chunks_dir()
+        if not cdir:
+            self.report({"WARNING"}, "Nu exista inca chunk-uri pentru harta asta. Apasa 'Imparte harta in chunk-uri'.")
+            return {"CANCELLED"}
+        subprocess.Popen(["explorer.exe", str(cdir)])
+        return {"FINISHED"}
+
+
+class HARTA_PT_chunks(bpy.types.Panel):
+    bl_label = "6. Chunk-uri (pe bucati)"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Harta"
+    bl_order = 2
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.harta
+        cdir = _find_chunks_dir()
+        in_chunk = bool(bpy.data.filepath and Path(bpy.data.filepath).stem.startswith("chunk_"))
+        if in_chunk:
+            layout.label(text=f"Editezi: {Path(bpy.data.filepath).name}", icon="FILE_3D")
+            layout.label(text="Salveaza (Ctrl+S), MASTER se actualizeaza singur")
+        else:
+            has_prev = bpy.data.collections.get("_Chunk_Preview") is not None
+            layout.prop(s, "chunk_size")
+            layout.operator("harta.preview_chunks", text="Previzualizeaza / Editeaza margini", icon="SHADING_BBOX")
+            if has_prev:
+                layout.label(text="Muta cu G, intinde cu S+X / S+Y")
+                row = layout.row(align=True)
+                row.operator("harta.save_chunk_zones", text="Salveaza in browser", icon="FILE_TICK")
+                row.operator("harta.clear_chunk_preview", text="", icon="TRASH")
+            layout.operator("harta.split_chunks",
+                            text="Imparte pe cutiile tale" if has_prev else "Imparte harta in chunk-uri",
+                            icon="MOD_EXPLODE")
+        if cdir:
+            layout.separator()
+            layout.operator("harta.merge_chunks", icon="AUTOMERGE_ON")
+            layout.operator("harta.open_chunks_dir", icon="FILE_FOLDER")
 
 
 # ------------------------------------------------------------------------------------------ ecranul
@@ -816,8 +1563,11 @@ def _register_keys():
     KEYMAPS.append((km, km.keymap_items.new("view3d.view_selected", "F", "PRESS")))
 
 
-CLASSES = (HartaSettings, HARTA_OT_new_map, HARTA_OT_drop, HARTA_OT_rotate90, HARTA_OT_snap, HARTA_OT_draw_line,
-           HARTA_OT_array, HARTA_OT_scatter, HARTA_OT_open_library, HARTA_OT_tool, HARTA_PT_main)
+CLASSES = (HartaSettings, HARTA_OT_new_map, HARTA_OT_drop, HARTA_OT_drop_all, HARTA_OT_foundation, HARTA_OT_rotate90, HARTA_OT_snap, HARTA_OT_draw_line,
+           HARTA_OT_array, HARTA_OT_scatter, HARTA_OT_open_library, HARTA_OT_tool, HARTA_OT_apply_gta_tex,
+           HARTA_OT_preview_chunks, HARTA_OT_save_chunk_zones, HARTA_OT_clear_chunk_preview,
+           HARTA_OT_split_chunks, HARTA_OT_merge_chunks, HARTA_OT_open_chunks_dir,
+           HARTA_PT_main, HARTA_PT_textures, HARTA_PT_chunks)
 
 
 def register():

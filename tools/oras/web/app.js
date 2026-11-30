@@ -82,7 +82,7 @@
     { id: 'terrain', key: 'T', name: 'Teren (dealuri)', help: 'Pictezi dealurile: tragi = ridici, Shift = cobori, Ctrl = netezesti, Alt = platou.\nTii apasat pe loc = creste mai mult.\nStrazile puse pe teren urca si coboara singure cu el.\n[ si ] = marimea pensulei.' },
     { id: 'height', key: 'H', name: 'Inaltime nod', help: 'Pentru poduri si rampe: rotita peste un nod il ridica / coboara (Shift: 0,1 m); nodul nu mai sta pe teren.\nIn dreapta, "Pe teren" il pune inapoi pe teren.' },
     { id: 'zone', key: 'Z', name: 'Zona', help: 'Alegi zona, apoi click in cvartal.\nFiecare zona are stilul ei (fara amestec).' },
-    { id: 'area', key: 'P', name: 'Suprafata', help: 'Alegi ce desenezi (parc, piateta, parcare, teren de sport, gazon, apa sau cladiri), apoi click pe fiecare colt.\nClick pe primul colt, Enter sau dublu-click = gata. Click dreapta / Esc = un colt inapoi.\nColturile puse langa trotuar se lipesc de marginea lui; doua la rand pe acelasi trotuar = conturul urmeaza trotuarul (si pe curbe). Alt = fara lipire.\nParcurile, parcarile si cladirile raman in cvartalul in care le desenezi; apa merge oriunde (in joc e marea).' },
+    { id: 'area', key: 'P', name: 'Suprafata', help: 'Alegi ce desenezi (parc, piateta, parcare, sport, gazon, apa, plaja, padure), apoi click pe fiecare colt.\nSnap automat pe: colturi de strada/cvartal, marginea trotuarului, colturi si laturi ale altor suprafete (se imbina fara goluri!).\nDoua puncte la rand pe acelasi trotuar sau pe aceeasi suprafata vecina = conturul ii urmeaza exact marginea. Alt = fara snap.\nClick pe primul colt, Enter sau dublu-click = gata. Click dreapta / Esc = un colt inapoi.\nPe o suprafata selectata (V): trage punctele + de pe laturi ca sa adaugi colturi noi, Shift+Click pe un colt ca sa-l stergi.' },
     { id: 'brush', key: 'B', name: 'Pensula (copaci, props)', help: 'Alegi ce pictezi (copaci, tufe, gunoaie, masini abandonate, containere...) si tragi peste harta.\nShift + tras = sterge. "Cate unul" = pui un singur obiect si il rotesti tragand.' },
     { id: 'building', key: 'K', name: 'Cladire', help: 'Alegi o cladire (generata sau din GTA) si dai click: se intoarce singura cu fata spre strada si se lipeste de trotuar.\nRotita = roteste, Shift = o pui exact unde e mouse-ul.\nCvartalele o ocolesc la generare.' },
     { id: 'bg', key: 'F', name: 'Fundal (imagine)', help: 'Importi o harta sau o schita cu "Imagine de fundal" (sus), apoi o tragi cu mouse-ul la locul ei.\nRotita = mai mare / mai mica, Shift + rotita = roteste.\nApoi desenezi strazile peste ea cu unealta Strada.' },
@@ -177,6 +177,13 @@
       roadMode: 'drept', roadModes: ROAD_MODES, snapAngle: true, snapGrid: false, zOff: 0, undo: [], redo: [], zones: ZONES, tools: TOOLS,
       roadTypes: { strada: 'Strada (2 benzi)', artera: 'Artera (4 benzi)', alee: 'Alee' },
       areaTypes: AREA_TYPES, areaType: 'parc', areaPts: 0,
+      areaMode: 'draw', areaSnapOn: true, areaSplitGap: 16,
+      areaModes: [
+        { id: 'draw',  key: '1', name: 'Deseneaza', icon: 'M4 8l7-5 9 4-2 12-11 1z', help: 'Deseneaza un poligon nou cu snap automat pe colturi de strada, trotuare si alte suprafete. Alt = liber.' },
+        { id: 'edit',  key: '2', name: 'Editeaza',  icon: 'M5 19l4-1 10-10-3-3L6 15l-1 4zM14 6l3 3', help: 'Click pe o suprafata ca s-o selectezi/muti. Trage colturile (cu snap) sau punctele + de pe laturi pt. colt nou. Shift+Click pe colt = sterge.' },
+        { id: 'split', key: '3', name: 'Taie',      icon: 'M4 4l16 16M4 20L20 4', help: 'Click A -> click B peste o suprafata ca s-o separi in 2 bucati. Cu Spatiu > 0 m lasa culoar curat ca sa pui strada intre ele!' },
+        { id: 'fill',  key: '4', name: 'Umple',     icon: 'M4 6h16v12H4zM8 10h8v4H8z', help: '1 click intr-un cvartal de strazi ca sa-l umpli exact pana in toate colturile trotuarelor.' },
+      ],
       propSets: PROP_SETS, brushSet: 'copaci', brushModel: '', brushMode: 'pensula', brushRadius: 12, brushDensity: 1,
       buildPresets: BUILD_PRESETS, buildPick: BUILD_PRESETS[0], buildRot: 0, gtaQuery: '', catalog: [],
       terrainModes: TERRAIN_MODES, terrainMode: 'ridica', terrainRadius: 50, terrainStrength: 1, terrainHeight: 3, showRelief: true, showFoot: true, footVer: 0,
@@ -1106,8 +1113,24 @@
         if (want('zone')) for (let i = 0; i < this.plan.zones.length; i++) if (dist(p, this.plan.zones[i]) < r) return { kind: 'zone', i: i };
         if (want('alt')) for (let i = 0; i < this.plan.altitudini.length; i++) if (dist(p, this.plan.altitudini[i]) < r) return { kind: 'alt', i: i };
         if (want('areapt')) {
-          for (const a of this.plan.suprafete || []) {
+          // verifica mai intai colturile suprafetei selectate, apoi restul
+          const selId = this.sel && (this.sel.kind === 'area' || this.sel.kind === 'areapt') ? this.sel.id : null;
+          const list = (this.plan.suprafete || []).slice().sort((a, b) => (b.id === selId) - (a.id === selId));
+          for (const a of list) {
             for (let i = 0; i < a.puncte.length; i++) if (dist(p, { x: a.puncte[i][0], y: a.puncte[i][1] }) < r) return { kind: 'areapt', id: a.id, i: i };
+          }
+          // puncte "+" pe mijlocul laturilor suprafetei selectate -> adauga colt nou
+          if (selId && (this.tool === 'select' || (this.tool === 'area' && this.areaMode === 'edit'))) {
+            const a = (this.plan.suprafete || []).find(o => o.id === selId);
+            if (a && a.puncte.length >= 3) {
+              const n = a.puncte.length;
+              for (let i = 0; i < n; i++) {
+                const p0 = a.puncte[i], p1 = a.puncte[(i + 1) % n];
+                if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) * V.scale < 24) continue;
+                const mx = (p0[0] + p1[0]) / 2, my = (p0[1] + p1[1]) / 2;
+                if (dist(p, { x: mx, y: my }) < r * 0.9) return { kind: 'areamid', id: a.id, i: i + 1, x: mx, y: my };
+              }
+            }
           }
         }
         if (want('prop')) {
@@ -1510,6 +1533,7 @@
       },
       straighten() { this.snapshot(); this.selRoad.puncte = []; this.changed(); },
       finishChain(all) {
+        if (V.splitLine) { V.splitLine = null; V.need = true; return; }
         if (V.area) {
           // suprafata in lucru: Enter / dublu-click = gata, click dreapta / Esc = un colt inapoi
           if (all === true) this.finishArea();
@@ -1531,6 +1555,28 @@
         if (ev.button === 2) { this.finishChain(); return; }
         if (this.tool === 'select') {
           const h = this.hit(p);
+          if (h && h.kind === 'areamid') {
+            const a = this.plan.suprafete.find(o => o.id === h.id);
+            if (a) {
+              this.snapshot();
+              a.puncte.splice(h.i, 0, [+h.x.toFixed(2), +h.y.toFixed(2)]);
+              this.sel = { kind: 'areapt', id: h.id, i: h.i };
+              V.drag = { kind: 'areapt', id: h.id, i: h.i };
+              this.changed();
+            }
+            return;
+          }
+          if (h && h.kind === 'areapt' && ev.shiftKey) {
+            const a = this.plan.suprafete.find(o => o.id === h.id);
+            if (a && a.puncte.length > 3) {
+              this.snapshot();
+              a.puncte.splice(h.i, 1);
+              this.sel = { kind: 'area', id: h.id };
+              this.changed();
+              this.status = 'colt sters (' + a.puncte.length + ' colturi ramase)';
+            }
+            return;
+          }
           this.sel = !h ? null : h.kind === 'point' ? { kind: 'road', id: h.id } : h;
           if (h && ['node', 'zone', 'alt', 'point', 'areapt', 'prop'].includes(h.kind)) { this.snapshot(); V.drag = h; }
           if (h && h.kind === 'building') {
@@ -1569,7 +1615,7 @@
           }
           this.changed();
         } else if (this.tool === 'area') {
-          this.areaClick(p, ev);
+          this.areaToolDown(p, ev);
         } else if (this.tool === 'terrain') {
           this.startTerrain(p, ev);
         } else if (this.tool === 'brush') {
@@ -1610,9 +1656,10 @@
           if (d.kind === 'zone') { Object.assign(this.plan.zones[d.i], { x: q.x, y: q.y }); }
           if (d.kind === 'alt') { Object.assign(this.plan.altitudini[d.i], { x: q.x, y: q.y }); }
           if (d.kind === 'point') { this.$set(this.plan.roads.find(r => r.id === d.id).puncte, d.i, [q.x, q.y]); }
-          if (d.kind === 'areapt') {     // si coltul tras se lipeste de marginea trotuarului (Alt = fara)
-            const c = !ev.altKey && this.curbSnap(p);
-            this.$set(this.plan.suprafete.find(o => o.id === d.id).puncte, d.i, c ? [c.x, c.y] : [q.x, q.y]);
+          if (d.kind === 'areapt') {     // snap inteligent: colt suprafata / colt strada / latura suprafata / trotuar (Alt = liber)
+            const sn = (this.areaSnapOn && !ev.altKey) ? this.areaSnap(p, d.id, d.i) : null;
+            V.areaSnap = sn;
+            this.$set(this.plan.suprafete.find(o => o.id === d.id).puncte, d.i, sn ? [sn.x, sn.y] : [q.x, q.y]);
           }
           if (d.kind === 'area') {
             const a = this.plan.suprafete.find(o => o.id === d.id), dx = q.x - Math.round(d.sx * 2) / 2, dy = q.y - Math.round(d.sy * 2) / 2;
@@ -1637,7 +1684,7 @@
         if (V.stroke) this.endStroke();
         if (V.drag && V.drag.kind === 'proprot') this.changed();
         if (V.drag && V.drag.kind === 'node' && V.drag.onto) this.mergeNodes(V.drag.id, V.drag.onto);
-        V.drag = null; V.pan = null;
+        V.drag = null; V.pan = null; V.areaSnap = null;
       },
       wheel(ev) {
         const p = this.toWorld(ev);
@@ -1692,6 +1739,10 @@
           const mode = TERRAIN_MODES.find(o => o.key === e.key);
           if (mode) { this.terrainMode = mode.id; return; }
         }
+        if (this.tool === 'area') {
+          const mode = this.areaModes.find(o => o.key === e.key);
+          if (mode) { this.setAreaMode(mode.id); return; }
+        }
         if ((this.tool === 'terrain' || this.tool === 'brush') && (e.key === '[' || e.key === ']')) {
           const k2 = e.key === ']' ? 1.2 : 1 / 1.2;
           if (this.tool === 'terrain') this.terrainRadius = Math.round(Math.max(10, Math.min(200, this.terrainRadius * k2)));
@@ -1741,18 +1792,290 @@
         if (c1.u < c0.u) ks.reverse();
         return ks.map(at);
       },
+      // snap complet pentru suprafete (cu prioritati clare):
+      // 1) colt de alta suprafata -> imbinare perfecta fara goluri
+      // 2) colt de strada / cvartal / trotuar intersectie / nod strada
+      // 3) latura de alta suprafata (cu auto-urmarire a conturului vecin!)
+      // 4) marginea exterioara a trotuarului (curbSnap + curbRun)
+      areaSnap(p, excludeAreaId, excludePtIdx) {
+        const tolPt = Math.max(11 / V.scale, 1.8);
+        const tolEdge = Math.max(9 / V.scale, 1.4);
+
+        // 1) Colturi ale altor suprafete (sau ale aceleiasi suprafete, mai putin punctul tras)
+        let bestPt = null;
+        for (const a of this.plan.suprafete || []) {
+          const pts = a.puncte || [];
+          for (let i = 0; i < pts.length; i++) {
+            if (a.id === excludeAreaId && i === excludePtIdx) continue;
+            const d = Math.hypot(p.x - pts[i][0], p.y - pts[i][1]);
+            if (d < tolPt && (!bestPt || d < bestPt.d)) {
+              bestPt = { kind: 'area_pt', label: 'Colt suprafata', d, x: +pts[i][0].toFixed(2), y: +pts[i][1].toFixed(2), areaId: a.id, idx: i };
+            }
+          }
+        }
+        if (bestPt) return bestPt;
+
+        // 2) Colturi de strada / cvartal (blocks + trotuare intersectii) si noduri de strada
+        const A = this.analysis;
+        let bestCorner = null;
+        if (A && A.blocks) {
+          for (const b of A.blocks) {
+            const poly = b.poligon || [];
+            for (let i = 0; i < poly.length; i++) {
+              const d = Math.hypot(p.x - poly[i][0], p.y - poly[i][1]);
+              if (d < tolPt && (!bestCorner || d < bestCorner.d)) {
+                bestCorner = { kind: 'street_pt', label: 'Colt strada', d, x: +poly[i][0].toFixed(2), y: +poly[i][1].toFixed(2) };
+              }
+            }
+          }
+        }
+        if (A && A.junctions) {
+          for (const j of Object.values(A.junctions)) {
+            for (const tr of j.trotuare || []) {
+              const poly = tr.poligon || [];
+              for (let i = 0; i < poly.length; i++) {
+                const d = Math.hypot(p.x - poly[i][0], p.y - poly[i][1]);
+                if (d < tolPt && (!bestCorner || d < bestCorner.d)) {
+                  bestCorner = { kind: 'street_pt', label: 'Colt trotuar', d, x: +poly[i][0].toFixed(2), y: +poly[i][1].toFixed(2) };
+                }
+              }
+            }
+          }
+        }
+        for (const n of this.plan.nodes || []) {
+          const d = Math.hypot(p.x - n.x, p.y - n.y);
+          if (d < tolPt * 0.9 && (!bestCorner || d < bestCorner.d)) {
+            bestCorner = { kind: 'street_pt', label: 'Nod strada', d, x: +n.x.toFixed(2), y: +n.y.toFixed(2) };
+          }
+        }
+        if (bestCorner) return bestCorner;
+
+        // 3) Latura de alta suprafata (pentru lipire / imbinare directa pe margine)
+        let bestEdge = null;
+        for (const a of this.plan.suprafete || []) {
+          if (a.id === excludeAreaId) continue;
+          const pts = a.puncte || [], n = pts.length;
+          if (n < 3) continue;
+          for (let i = 0; i < n; i++) {
+            const pa = { x: pts[i][0], y: pts[i][1] }, pb = { x: pts[(i + 1) % n][0], y: pts[(i + 1) % n][1] };
+            const s = segDist(p, pa, pb);
+            if (s.d < tolEdge && (!bestEdge || s.d < bestEdge.d)) {
+              bestEdge = { kind: 'area_edge', label: 'Latura suprafata', d: s.d, x: +s.q.x.toFixed(2), y: +s.q.y.toFixed(2), areaId: a.id, idx: i, t: s.t };
+            }
+          }
+        }
+        if (bestEdge) return bestEdge;
+
+        // 4) Marginea exterioara a trotuarului (urmeaza si curbele)
+        const c = this.curbSnap(p);
+        if (c) return Object.assign({ kind: 'curb', label: 'Margine trotuar' }, c);
+        return null;
+      },
+      // cand pui 2 puncte la rand pe aceeasi suprafata vecina, urmeaza cel mai scurt drum pe conturul ei
+      areaEdgeRun(s0, s1) {
+        if (!s0 || !s1 || !s0.areaId || s0.areaId !== s1.areaId) return [];
+        const a = (this.plan.suprafete || []).find(o => o.id === s0.areaId);
+        if (!a || !a.puncte || a.puncte.length < 3) return [];
+        const P = a.puncte, n = P.length;
+        const pos = s => s.kind === 'area_pt' ? s.idx : (s.idx + (s.t || 0));
+        const u0 = pos(s0), u1 = pos(s1);
+        const walk = dir => {
+          const out = [];
+          let cur = dir > 0 ? Math.floor(u0) : Math.ceil(u0);
+          for (let step = 0; step < n; step++) {
+            cur = (cur + dir + n) % n;
+            const dEnd = dir > 0 ? ((u1 - cur + n) % n) : ((cur - u1 + n) % n);
+            if (dEnd < 1e-4 || (dir > 0 && cur === Math.floor(u1) && s1.kind === 'area_pt') || (dir < 0 && cur === Math.ceil(u1) % n && s1.kind === 'area_pt')) break;
+            if (dir > 0 && Math.floor(u1) === (cur - 1 + n) % n && s1.kind === 'area_edge' && step > 0) break;
+            if (dir < 0 && Math.floor(u1) === cur && s1.kind === 'area_edge') { out.push(P[cur].slice()); break; }
+            out.push(P[cur].slice());
+            if (dir > 0 && cur === Math.floor(u1) && s1.kind === 'area_edge') break;
+          }
+          return out;
+        };
+        const pathLen = arr => {
+          let L = 0, prev = [s0.x, s0.y];
+          for (const q of arr) { L += Math.hypot(q[0] - prev[0], q[1] - prev[1]); prev = q; }
+          return L + Math.hypot(s1.x - prev[0], s1.y - prev[1]);
+        };
+        const fwd = walk(1), bwd = walk(-1);
+        const chosen = pathLen(fwd) <= pathLen(bwd) ? fwd : bwd;
+        // nu adauga puncte duplicate de capat
+        return chosen.filter(q => Math.hypot(q[0] - s0.x, q[1] - s0.y) > 0.4 && Math.hypot(q[0] - s1.x, q[1] - s1.y) > 0.4);
+      },
+      setAreaMode(m) {
+        this.areaMode = m;
+        V.area = null; this.areaPts = 0; V.splitLine = null; V.areaSnap = null;
+        V.need = true;
+      },
+      focusArea(sf) {
+        if (!sf || !sf.puncte || !sf.puncte.length) return;
+        this.sel = { kind: 'area', id: sf.id };
+        if (this.tool === 'area' && this.areaMode === 'draw') this.areaMode = 'edit';
+        const cx = sf.puncte.reduce((s, q) => s + q[0], 0) / sf.puncte.length;
+        const cy = sf.puncte.reduce((s, q) => s + q[1], 0) / sf.puncte.length;
+        V.cx = cx; V.cy = cy; V.need = true;
+      },
+      startSplitSelectedArea() {
+        this.tool = 'area';
+        this.areaMode = 'split';
+        V.area = null; this.areaPts = 0; V.splitLine = null; V.need = true;
+        this.status = 'Click A -> click B peste suprafata ca s-o tai in 2 bucati';
+      },
+      smoothSelArea() {
+        const a = this.selArea;
+        if (!a || !a.puncte || a.puncte.length < 3) return;
+        if (a.puncte.length > 90) { this.status = 'suprafata are deja multe colturi (' + a.puncte.length + ')'; return; }
+        this.snapshot();
+        const P = a.puncte, n = P.length, out = [];
+        for (let i = 0; i < n; i++) {
+          const p0 = P[i], p1 = P[(i + 1) % n];
+          out.push([+(p0[0] * 0.75 + p1[0] * 0.25).toFixed(2), +(p0[1] * 0.75 + p1[1] * 0.25).toFixed(2)]);
+          out.push([+(p0[0] * 0.25 + p1[0] * 0.75).toFixed(2), +(p0[1] * 0.25 + p1[1] * 0.75).toFixed(2)]);
+        }
+        a.puncte = out;
+        this.changed();
+        this.status = 'colturi rotunjite (' + out.length + ' colturi)';
+      },
+      // Sutherland-Hodgman half-plane clip: pastreaza partea cu dot(p - A, n) >= offset
+      clipPolyHalfPlane(poly, ax, ay, nx, ny, offset) {
+        if (!poly || poly.length < 3) return [];
+        const out = [];
+        const val = pt => (pt[0] - ax) * nx + (pt[1] - ay) * ny - offset;
+        for (let i = 0; i < poly.length; i++) {
+          const cur = poly[i], nxt = poly[(i + 1) % poly.length];
+          const vc = val(cur), vn = val(nxt);
+          if (vc >= -1e-6) out.push(cur.slice());
+          if ((vc >= 0 && vn < 0) || (vc < 0 && vn >= 0)) {
+            const t = vc / (vc - vn);
+            out.push([+(cur[0] + (nxt[0] - cur[0]) * t).toFixed(2), +(cur[1] + (nxt[1] - cur[1]) * t).toFixed(2)]);
+          }
+        }
+        // elimina puncte consecutive duplicate
+        const clean = [];
+        for (const q of out) {
+          if (!clean.length || Math.hypot(q[0] - clean[clean.length - 1][0], q[1] - clean[clean.length - 1][1]) > 0.2) clean.push(q);
+        }
+        if (clean.length > 1 && Math.hypot(clean[0][0] - clean[clean.length - 1][0], clean[0][1] - clean[clean.length - 1][1]) <= 0.2) clean.pop();
+        return clean.length >= 3 && polyArea(clean) > 4 ? clean : [];
+      },
+      splitAreaByLine(pa, pb) {
+        const dx = pb.x - pa.x, dy = pb.y - pa.y, L = Math.hypot(dx, dy);
+        if (L < 2) return;
+        const nx = -dy / L, ny = dx / L, halfGap = (this.areaSplitGap || 0) * 0.5;
+        const list = this.plan.suprafete || [];
+        // taie suprafata selectata daca linia o traverseaza, altfel toate suprafetele traversate
+        const targets = [];
+        const selId = this.selArea ? this.selArea.id : null;
+        const testOne = sf => {
+          const leftP = this.clipPolyHalfPlane(sf.puncte, pa.x, pa.y, nx, ny, halfGap);
+          const rightP = this.clipPolyHalfPlane(sf.puncte, pa.x, pa.y, -nx, -ny, halfGap);
+          return (leftP.length >= 3 && rightP.length >= 3) ? { sf, leftP, rightP } : null;
+        };
+        if (selId) {
+          const s = list.find(o => o.id === selId);
+          const r = s && testOne(s);
+          if (r) targets.push(r);
+        }
+        if (!targets.length) {
+          for (const sf of list) { const r = testOne(sf); if (r) targets.push(r); }
+        }
+        if (!targets.length) {
+          this.status = 'linia nu imparte nicio suprafata in 2 bucati valide';
+          return;
+        }
+        this.snapshot();
+        let lastId = null;
+        for (const t of targets) {
+          t.sf.puncte = t.leftP;
+          const nid = this.nextId('s', this.plan.suprafete);
+          const copy = Object.assign({}, t.sf, { id: nid, puncte: t.rightP });
+          this.plan.suprafete.push(copy);
+          lastId = nid;
+        }
+        this.sel = { kind: 'area', id: lastId };
+        this.changed();
+        this.status = 'taiat in 2 bucati' + (this.areaSplitGap ? ' (culoar ' + this.areaSplitGap + ' m pentru strada)' : ' (lipite)');
+      },
+      areaToolDown(p, ev) {
+        if (this.areaMode === 'draw') { this.areaClick(p, ev); return; }
+        if (this.areaMode === 'edit') {
+          const h = this.hit(p, ['areapt', 'area']);
+          if (h && h.kind === 'areamid') {
+            const a = this.plan.suprafete.find(o => o.id === h.id);
+            if (a) {
+              this.snapshot();
+              a.puncte.splice(h.i, 0, [+h.x.toFixed(2), +h.y.toFixed(2)]);
+              this.sel = { kind: 'areapt', id: h.id, i: h.i };
+              V.drag = { kind: 'areapt', id: h.id, i: h.i };
+              this.changed();
+            }
+            return;
+          }
+          if (h && h.kind === 'areapt' && ev.shiftKey) {
+            const a = this.plan.suprafete.find(o => o.id === h.id);
+            if (a && a.puncte.length > 3) {
+              this.snapshot();
+              a.puncte.splice(h.i, 1);
+              this.sel = { kind: 'area', id: h.id };
+              this.changed();
+              this.status = 'colt sters (' + a.puncte.length + ' colturi ramase)';
+            }
+            return;
+          }
+          if (h && h.kind === 'areapt') {
+            this.sel = h; this.snapshot(); V.drag = h; V.need = true; return;
+          }
+          if (h && h.kind === 'area') {
+            const a = this.plan.suprafete.find(o => o.id === h.id);
+            this.sel = h; this.snapshot();
+            V.drag = { kind: 'area', id: h.id, sx: p.x, sy: p.y, orig: a.puncte.map(q => q.slice()) };
+            V.need = true; return;
+          }
+          this.sel = null;
+          V.pan = { x: ev.clientX, y: ev.clientY, cx: V.cx, cy: V.cy };
+          V.need = true; return;
+        }
+        if (this.areaMode === 'split') {
+          if (!V.splitLine) {
+            V.splitLine = { a: { x: +p.x.toFixed(2), y: +p.y.toFixed(2) } };
+            V.need = true;
+          } else {
+            const a = V.splitLine.a;
+            V.splitLine = null;
+            this.splitAreaByLine(a, p);
+          }
+          return;
+        }
+        if (this.areaMode === 'fill') {
+          const blks = (this.analysis && this.analysis.blocks) || [];
+          const b = blks.find(bl => bl.poligon && bl.poligon.length >= 3 && inPoly(p, bl.poligon));
+          if (!b) { this.status = 'da click in interiorul unui cvartal marginit de strazi'; return; }
+          this.snapshot();
+          if (!this.plan.suprafete) this.$set(this.plan, 'suprafete', []);
+          const id = this.nextId('s', this.plan.suprafete);
+          const pts = b.poligon.map(q => [+q[0].toFixed(2), +q[1].toFixed(2)]);
+          this.plan.suprafete.push({ id: id, tip: this.areaType, puncte: pts });
+          this.sel = { kind: 'area', id: id };
+          this.changed();
+          this.status = 'cvartal umplut cu ' + (AMAP[this.areaType] || { nume: this.areaType }).nume.split(' (')[0] + ' (' + polyArea(pts).toFixed(0) + ' m²)';
+        }
+      },
       areaClick(p, ev) {
-        const c = !ev.altKey && this.curbSnap(p);
-        const q = c ? { x: c.x, y: c.y } : ev.altKey ? p : { x: Math.round(p.x), y: Math.round(p.y) };
+        const sn = (this.areaSnapOn && !ev.altKey) ? this.areaSnap(p) : null;
+        const q = sn ? { x: sn.x, y: sn.y } : ev.altKey ? p : { x: Math.round(p.x), y: Math.round(p.y) };
         if (!V.area) V.area = { pts: [] };
         const pts = V.area.pts;
-        if (pts.length >= 3 && dist(q, { x: pts[0][0], y: pts[0][1] }) < 10 / V.scale) { this.finishArea(); return; }
+        if (pts.length >= 3 && dist(q, { x: pts[0][0], y: pts[0][1] }) < 11 / V.scale) { this.finishArea(); return; }
         const last = pts[pts.length - 1];
         if (last && Math.hypot(last[0] - q.x, last[1] - q.y) < 0.5) return;
-        // doua colturi la rand pe acelasi trotuar: conturul urmeaza marginea lui, nu o linie dreapta peste el
-        const prev = V.area.curb;
-        if (c && prev && prev.road === c.road && prev.side === c.side) this.curbRun(prev, c).forEach(v => pts.push(v));
-        V.area.curb = c || null;
+        const prevSnap = V.area.snap;
+        if (sn && sn.kind === 'curb' && prevSnap && prevSnap.kind === 'curb' && prevSnap.road === sn.road && prevSnap.side === sn.side) {
+          this.curbRun(prevSnap, sn).forEach(v => pts.push(v));
+        } else if (sn && prevSnap && sn.areaId && prevSnap.areaId === sn.areaId) {
+          this.areaEdgeRun(prevSnap, sn).forEach(v => pts.push(v));
+        }
+        V.area.snap = sn || null;
         pts.push([q.x, q.y]); this.areaPts = pts.length; V.need = true;
       },
       finishArea() {
@@ -2114,13 +2437,94 @@
       },
       drawGhosts(ctx) {
         const m = V.mouse, s = V.scale;
-        if (V.area) {
-          const pts = V.area.pts.concat(m ? [[m.x, m.y]] : []);
-          this.poly(ctx, pts, pts.length > 2);
-          if (pts.length > 2) { ctx.fillStyle = this.areaColor(this.areaType) + '55'; ctx.fill(); }
-          ctx.strokeStyle = '#ffd24a'; ctx.lineWidth = 1.5; ctx.setLineDash([6, 4]); ctx.stroke(); ctx.setLineDash([]);
-          V.area.pts.forEach((p, i) => { const w = i ? 6 : 11; ctx.fillStyle = i ? '#ffd24a' : '#ffffff'; ctx.fillRect(this.sx(p[0]) - w / 2, this.sy(p[1]) - w / 2, w, w); });
-          if (m) this.tag(ctx, m, V.area.pts.length + ' colturi' + (pts.length >= 3 ? '  ·  ' + polyArea(pts).toFixed(0) + ' m²  ·  Enter = gata' : ''));
+        const drawSnapPin = (sn, isClose) => {
+          if (!sn && !isClose) return;
+          const sx = this.sx(sn.x), sy = this.sy(sn.y);
+          ctx.save();
+          if (isClose) {
+            ctx.beginPath(); ctx.arc(sx, sy, 9, 0, Math.PI * 2);
+            ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.5; ctx.stroke();
+            ctx.beginPath(); ctx.arc(sx, sy, 13, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(255,210,74,.85)'; ctx.lineWidth = 1.5; ctx.stroke();
+          } else if (sn.kind === 'area_pt' || sn.kind === 'area_edge') {
+            ctx.translate(sx, sy); ctx.rotate(Math.PI / 4);
+            ctx.fillStyle = 'rgba(0,245,255,.35)'; ctx.fillRect(-6, -6, 12, 12);
+            ctx.strokeStyle = '#00f5ff'; ctx.lineWidth = 2; ctx.strokeRect(-6, -6, 12, 12);
+          } else if (sn.kind === 'street_pt') {
+            ctx.beginPath(); ctx.arc(sx, sy, 7.5, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(77,255,136,.32)'; ctx.fill();
+            ctx.strokeStyle = '#4dff88'; ctx.lineWidth = 2.2; ctx.stroke();
+          } else {
+            ctx.beginPath(); ctx.arc(sx, sy, 6.5, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(255,210,74,.28)'; ctx.fill();
+            ctx.strokeStyle = '#ffd24a'; ctx.lineWidth = 2; ctx.stroke();
+          }
+          ctx.restore();
+        };
+        if (this.tool === 'area' && m) {
+          if (this.areaMode === 'split') {
+            if (V.splitLine && V.splitLine.a) {
+              const a = V.splitLine.a, dx = m.x - a.x, dy = m.y - a.y, L = Math.hypot(dx, dy) || 1;
+              const nx = -dy / L, ny = dx / L, hg = (this.areaSplitGap || 0) * 0.5;
+              if (hg > 0.1) {
+                const band = [
+                  [a.x + nx * hg, a.y + ny * hg], [m.x + nx * hg, m.y + ny * hg],
+                  [m.x - nx * hg, m.y - ny * hg], [a.x - nx * hg, a.y - ny * hg],
+                ];
+                this.poly(ctx, band, true);
+                ctx.fillStyle = 'rgba(239,90,76,.22)'; ctx.fill();
+                ctx.strokeStyle = 'rgba(239,90,76,.75)'; ctx.lineWidth = 1.2; ctx.setLineDash([4, 4]); ctx.stroke(); ctx.setLineDash([]);
+              }
+              ctx.beginPath(); ctx.moveTo(this.sx(a.x), this.sy(a.y)); ctx.lineTo(this.sx(m.x), this.sy(m.y));
+              ctx.strokeStyle = '#ff4d4f'; ctx.lineWidth = 2.2; ctx.setLineDash([7, 4]); ctx.stroke(); ctx.setLineDash([]);
+              ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(this.sx(a.x), this.sy(a.y), 4.5, 0, Math.PI * 2); ctx.fill();
+              this.tag(ctx, m, 'Click B = taie' + (this.areaSplitGap ? ' (culoar ' + this.areaSplitGap + ' m)' : ' (lipite)') + '  ·  Esc = anuleaza');
+            } else {
+              this.tag(ctx, m, 'Click A = incepe linia de taiere');
+            }
+          } else if (this.areaMode === 'fill') {
+            const blks = (this.analysis && this.analysis.blocks) || [];
+            const b = blks.find(bl => bl.poligon && bl.poligon.length >= 3 && inPoly(m, bl.poligon));
+            if (b) {
+              this.poly(ctx, b.poligon, true);
+              ctx.fillStyle = this.areaColor(this.areaType) + '66'; ctx.fill();
+              ctx.strokeStyle = '#4dff88'; ctx.lineWidth = 2.2; ctx.stroke();
+              this.tag(ctx, m, 'Click = umple cvartalul (' + polyArea(b.poligon).toFixed(0) + ' m²)');
+            } else {
+              this.tag(ctx, m, 'Muta cursorul intr-un cvartal de strazi');
+            }
+          } else if (this.areaMode === 'draw') {
+            const sn = (this.areaSnapOn && !(V.mods && V.mods.altKey)) ? this.areaSnap(m) : null;
+            const mp = sn ? { x: sn.x, y: sn.y } : (V.mods && V.mods.altKey) ? m : { x: Math.round(m.x), y: Math.round(m.y) };
+            const closing = V.area && V.area.pts.length >= 3 && dist(mp, { x: V.area.pts[0][0], y: V.area.pts[0][1] }) < 11 / s;
+            const targetPt = closing ? { x: V.area.pts[0][0], y: V.area.pts[0][1] } : mp;
+            if (V.area) {
+              let extra = [];
+              const prevSnap = V.area.snap;
+              if (!closing && sn && sn.kind === 'curb' && prevSnap && prevSnap.kind === 'curb' && prevSnap.road === sn.road && prevSnap.side === sn.side) {
+                extra = this.curbRun(prevSnap, sn);
+              } else if (!closing && sn && prevSnap && sn.areaId && prevSnap.areaId === sn.areaId) {
+                extra = this.areaEdgeRun(prevSnap, sn);
+              }
+              const pts = V.area.pts.concat(extra, closing ? [] : [[targetPt.x, targetPt.y]]);
+              this.poly(ctx, pts, pts.length > 2);
+              if (pts.length > 2) { ctx.fillStyle = this.areaColor(this.areaType) + '55'; ctx.fill(); }
+              ctx.strokeStyle = '#ffd24a'; ctx.lineWidth = 1.8; ctx.setLineDash([6, 4]); ctx.stroke(); ctx.setLineDash([]);
+              V.area.pts.forEach((p, i) => { const w = i ? 6 : 11; ctx.fillStyle = i ? '#ffd24a' : '#ffffff'; ctx.fillRect(this.sx(p[0]) - w / 2, this.sy(p[1]) - w / 2, w, w); });
+              drawSnapPin(closing ? targetPt : sn, closing);
+              const snapTxt = closing ? 'Click = inchide' : (sn ? sn.label + (extra.length ? ' (urmeaza marginea)' : '') : 'Liber');
+              this.tag(ctx, targetPt, V.area.pts.length + ' colturi' + (pts.length >= 3 ? '  ·  ' + polyArea(pts).toFixed(0) + ' m²' : '') + '  ·  ' + snapTxt);
+            } else {
+              drawSnapPin(sn, false);
+              if (sn) this.tag(ctx, targetPt, sn.label + '  ·  Alt = fara snap');
+            }
+          } else if (this.areaMode === 'edit' && V.drag && V.drag.kind === 'areapt' && V.areaSnap) {
+            drawSnapPin(V.areaSnap, false);
+            this.tag(ctx, V.areaSnap, V.areaSnap.label);
+          }
+        } else if (V.drag && V.drag.kind === 'areapt' && V.areaSnap) {
+          drawSnapPin(V.areaSnap, false);
+          this.tag(ctx, V.areaSnap, V.areaSnap.label);
         }
         if (!m) return;
         if (this.tool === 'brush' && this.brushMode === 'pensula') {
@@ -2207,6 +2611,20 @@
             ctx.strokeStyle = on ? '#ffd24a' : c; ctx.lineWidth = on ? 2 : 1.2;
             ctx.setLineDash(a.tip === 'apa' ? [] : [5, 4]); ctx.stroke(); ctx.setLineDash([]);
             if (on || this.tool === 'area') a.puncte.forEach(p => { ctx.fillStyle = on ? '#ffd24a' : c; ctx.fillRect(this.sx(p[0]) - 3.5, this.sy(p[1]) - 3.5, 7, 7); });
+            // puncte "+" pe mijlocul laturilor cand suprafata e selectata (trage pentru colt nou)
+            if (on && (this.tool === 'select' || (this.tool === 'area' && this.areaMode === 'edit'))) {
+              const n = a.puncte.length;
+              for (let i = 0; i < n; i++) {
+                const p0 = a.puncte[i], p1 = a.puncte[(i + 1) % n];
+                if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) * s < 24) continue;
+                const mx = this.sx((p0[0] + p1[0]) / 2), my = this.sy((p0[1] + p1[1]) / 2);
+                ctx.beginPath(); ctx.arc(mx, my, 4.5, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(20,24,32,.85)'; ctx.fill();
+                ctx.strokeStyle = '#ffd24a'; ctx.lineWidth = 1.2; ctx.stroke();
+                ctx.beginPath(); ctx.moveTo(mx - 2.2, my); ctx.lineTo(mx + 2.2, my); ctx.moveTo(mx, my - 2.2); ctx.lineTo(mx, my + 2.2);
+                ctx.strokeStyle = '#fff'; ctx.lineWidth = 1; ctx.stroke();
+              }
+            }
             if (s > 0.7) {
               const cx = a.puncte.reduce((t, p) => t + p[0], 0) / a.puncte.length, cy = a.puncte.reduce((t, p) => t + p[1], 0) / a.puncte.length;
               const label = (AMAP[a.tip] || { nume: a.tip }).nume.split(' (')[0];

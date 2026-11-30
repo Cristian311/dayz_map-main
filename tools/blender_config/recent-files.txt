@@ -1,2 +1,5 @@
+C:\Users\40727\Desktop\3d\dayz_map-main\output\orase\vice_coast_final_chunks\chunk_3_1.blend
+C:\Users\40727\Desktop\3d\dayz_map-main\output\orase\vice_coast_final_chunks\chunk_0_0.blend
+C:\Users\40727\Desktop\3d\dayz_map-main\output\orase\vice_coast_final.blend
 C:\Users\40727\Desktop\3d\dayz_map-main\output\orase\bohanx.blend
 C:\Users\40727\Desktop\3d\dayz_map-main\output\cartiere\cartier_98862.blend

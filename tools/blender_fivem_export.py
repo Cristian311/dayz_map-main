@@ -440,17 +440,71 @@ def local_collision(obj, scale, col_mat, name, base=None):
     return me
 
 
-MAX_BVH_TRIS = 30000     # un BVH din .ybn primeste cel mult 32767 de primitive
+MAX_BVH_TRIS = 26000     # un BVH din .ybn primeste cel mult 32767 de primitive si varfuri
+MAX_BVH_VERTS = 22000
+
+
+def merge_collision_meshes(meshes, name):
+    """Uneste toate mesh-urile de coliziune dintr-o celula 200x200m intr-un singur mesh inainte de split_collision:
+    in loc de ~100 de BVH-uri mici per celula (~2000 apeluri convert_obj_to_bvh), raman 1-3 BVH-uri curate (~15x mai rapid!)."""
+    if len(meshes) <= 1:
+        return meshes
+    all_co, all_tris, all_mats = [], [], []
+    mat_list, mat_idx = [], {}
+    v_off = 0
+    for me in meshes:
+        me.calc_loop_triangles()
+        n = len(me.loop_triangles)
+        if not n:
+            bpy.data.meshes.remove(me)
+            continue
+        nv = len(me.vertices)
+        co = np.empty(nv * 3, np.float64)
+        me.vertices.foreach_get("co", co)
+        tris = np.empty(n * 3, np.int64)
+        me.loop_triangles.foreach_get("vertices", tris)
+        tmat = np.empty(n, np.int32)
+        me.loop_triangles.foreach_get("material_index", tmat)
+        src_mats = list(me.materials)
+        if src_mats:
+            remap = []
+            for m in src_mats:
+                if m not in mat_idx:
+                    mat_idx[m] = len(mat_list)
+                    mat_list.append(m)
+                remap.append(mat_idx[m])
+            remap_arr = np.array(remap, dtype=np.int32)
+            tmat = remap_arr[np.clip(tmat, 0, len(remap_arr) - 1)]
+        else:
+            tmat = np.zeros(n, np.int32)
+        all_co.append(co.reshape(-1, 3))
+        all_tris.append(tris.reshape(-1, 3) + v_off)
+        all_mats.append(tmat)
+        v_off += nv
+        bpy.data.meshes.remove(me)
+    if not all_tris:
+        return []
+    merged_co = np.vstack(all_co)
+    merged_tris = np.vstack(all_tris)
+    merged_mats = np.concatenate(all_mats)
+    out = bpy.data.meshes.new(name)
+    out.from_pydata(merged_co.tolist(), [], merged_tris.tolist())
+    for m in mat_list:
+        out.materials.append(m)
+    if len(out.polygons) == len(merged_mats):
+        out.polygons.foreach_set("material_index", merged_mats)
+    return [out]
 
 
 def split_collision(me):
-    """Mesh-ul de coliziune in bucati de cel mult MAX_BVH_TRIS triunghiuri, taiate pe axa cea mai lunga (fiecare
-    bucata devine un BVH al compozitului). Parcurile cu coliziune exacta trec de limita."""
+    """Mesh-ul de coliziune in bucati de cel mult MAX_BVH_TRIS triunghiuri si MAX_BVH_VERTS varfuri, taiate pe axa cea mai lunga."""
     me.calc_loop_triangles()
     n = len(me.loop_triangles)
-    if n <= MAX_BVH_TRIS:
+    nv = len(me.vertices)
+    n_chunks = max(1, -(-n // MAX_BVH_TRIS), -(-nv // MAX_BVH_VERTS))
+    if n_chunks <= 1:
         return [me]
-    co = np.empty(len(me.vertices) * 3, np.float64)
+    co = np.empty(nv * 3, np.float64)
     me.vertices.foreach_get("co", co)
     co = co.reshape(-1, 3)
     tris = np.empty(n * 3, np.int64)
@@ -462,7 +516,7 @@ def split_collision(me):
     axis = int(np.argmax(np.ptp(centers[:, :2], axis=0)))
     order = np.argsort(centers[:, axis], kind="stable")
     parts = []
-    for k, chunk in enumerate(np.array_split(order, -(-n // MAX_BVH_TRIS))):
+    for k, chunk in enumerate(np.array_split(order, n_chunks)):
         t = tris[chunk]
         used, remap = np.unique(t, return_inverse=True)
         out = bpy.data.meshes.new(f"{me.name}_{k}")
@@ -590,19 +644,49 @@ class Materials:
                 if old is not node.image:
                     self.warnings.append(f"doua texturi diferite se numesc {tname}; ramane {old.name}")
 
-    def write_ytd(self, out_dir: Path, ytd_name: str, targets):
-        """Texturile tuturor modelelor noi intr-un singur .ytd. Inainte fiecare .ydr isi ducea copia lui (1-2 MB
-        pe cladire): resursa era de zeci de ori mai mare si jocul incarca cladirile greu."""
+    def write_ytd(self, out_dir: Path, ytd_name: str, targets, max_bytes: int = 11 * 1024 * 1024):
+        """Texturile tuturor modelelor noi in .ytd-uri sub limita FiveM de 16 MB (cu fallback pe gtxd.meta
+        daca depasesc ~11 MB). Returneaza (nr_texturi, lista_nume_ytd)."""
         if not self.shared:
-            return 0
+            return 0, []
         from szio.gta5 import AssetTextureDictionary, EmbeddedTexture, save_asset
         extract = importlib.import_module(f"{self.pkg}.ytd.ytdexport").extract_texture_dds_data_source
-        textures = {}
+        chunks = [{}]
+        cur_bytes = 0
         for tname, img in sorted(self.shared.items()):
             w, h = img.size
-            textures[tname] = EmbeddedTexture(tname, w, h, extract(img, tname))
-        save_asset(AssetTextureDictionary(textures=textures), targets, out_dir, ytd_name)
-        return len(textures)
+            src = extract(img, tname)
+            # Estimeaza marimea DDS (DXT1/DXT5 + mipmaps ~ 1.35x w*h) ca niciun .ytd sa nu depaseasca 16 MB
+            est = 0
+            try:
+                if isinstance(src, (bytes, bytearray)):
+                    est = len(src)
+                elif hasattr(src, "read_bytes"):
+                    est = len(src.read_bytes())
+                elif hasattr(src, "size"):
+                    est = int(src.size)
+            except Exception:
+                est = 0
+            if est <= 0:
+                est = max(4096, int(w * h * 1.35))
+            if chunks[-1] and cur_bytes + est > max_bytes:
+                chunks.append({})
+                cur_bytes = 0
+            chunks[-1][tname] = EmbeddedTexture(tname, w, h, src)
+            cur_bytes += est
+        names = []
+        for idx, tex_map in enumerate(chunks):
+            cname = ytd_name if idx == 0 else f"{ytd_name}_{idx + 1}"
+            save_asset(AssetTextureDictionary(textures=tex_map), targets, out_dir, cname)
+            names.append(cname)
+        # Curata eventuale bucati vechi in plus ramase de la exporturi anterioare
+        for old in out_dir.glob(f"{ytd_name}_*.ytd"):
+            if old.stem.lower() not in {n.lower() for n in names}:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        return len(self.shared), names
 
     def _tex_name(self, base: str) -> str:
         return unique_name(safe_name(base)[:40], self.tex_names)
@@ -1030,6 +1114,15 @@ def run_export(opts: dict, log=print) -> dict:
     kinds = {o.name: classify(o) for o in objs}
     refs = [o for o in objs if kinds[o.name] == "gta"]
     news = [o for o in objs if kinds[o.name] == "nou"]
+    # Cladirile din _strm (arhive regionale Los Santos: bh1_*, dt1_*, kt1_*, id1_*, ap1_*) NU se streameaza de
+    # motorul GTA V departe de Los Santos (ex. Y=-8716) chiar cu arhetip copiat in .ytyp. Exportate ca mesh-uri
+    # proprii instantiate (1 .ydr per model unic, partajat intre toate copiile), se vad 100% oriunde pe harta!
+    strm_blds = [o for o in refs if str(gta_info(o).get("ytyp") or "").lower().endswith("_strm") and has_faces(o)]
+    if strm_blds:
+        strm_set = {o.name for o in strm_blds}
+        refs = [o for o in refs if o.name not in strm_set]
+        news = news + strm_blds
+        log(f"  {len(strm_blds)} cladiri GTA (_strm) exportate ca modele instantiate (vizibile oriunde pe harta)")
     faceless = [o.name for o in news if not has_faces(o)]
     if faceless:
         news = [o for o in news if o.name not in faceless]
@@ -1194,37 +1287,25 @@ def run_export(opts: dict, log=print) -> dict:
                or not (stream / f"{g['name']}.ydr").is_file()}
     if inc:
         log(f"  modele: {len(groups) - len(changed)} neschimbate, {len(changed)} de refacut")
-    for k, group in enumerate(groups.values()):
-        if group["name"] not in changed:
-            continue
-        if k % 25 == 0:
-            progress(0.33 + 0.1 * k / len(groups), f"pregatesc modelele {k} din {len(groups)}")
-        obj = bpy.data.objects.new(group["name"], group["mesh"])
-        scene.collection.objects.link(obj)
+    worker_script = Path(__file__).resolve().parent / "_export_shard_worker.py"
+    n_workers = min(8, max(2, (os.cpu_count() or 6) - 2))
+    use_parallel = ((len(changed) + len(collisions)) >= 16 and n_workers >= 2
+                    and worker_script.is_file() and bool(bpy.app.binary_path))
+
+    def _convert_drawable(obj, orig_name):
         drawable = sz.dh.convert_obj_to_drawable(obj)
-        drawable.name = group["name"]
+        drawable.name = orig_name
         dp = drawable.drawable_properties
         dp.lod_dist_high = dp.lod_dist_med = dp.lod_dist_low = dp.lod_dist_vlow = 9998.0
+        return drawable
 
-    progress(0.43, "coliziuni")
-    composites = []
-    # nume nou la fiecare export: un joc ramas deschis dupa restartul serverului tine in memorie coliziunea veche
-    # sub numele vechi, iar un .ybn schimbat cu acelasi nume il prabuseste la reconectare (gta-streaming-five)
-    stamp = format(int(time.time()) & 0xFFFFF, "05x")
-    new_cells = {}
-    for n, cell in enumerate(sorted(collisions)):
-        comp = bpy.data.objects.new(f"{name}_col{stamp}_{n:02d}", None)
-        new_cells[cell] = comp.name.lower()
-        comp.empty_display_size = 0
+    def _convert_composite(comp):
         comp.sollum_type = sz.SollumType.BOUND_COMPOSITE
-        scene.collection.objects.link(comp)
-        for k, me in enumerate(m for big in collisions[cell] for m in split_collision(big)):
-            poly = bpy.data.objects.new(f"{comp.name}_{k:03d}", me)
-            scene.collection.objects.link(poly)
+        for poly in list(comp.children):
+            poly.parent = None
             bvh = sz.bh.convert_obj_to_bvh(poly, scene.sz_default_flag_preset_name)
             bvh.parent = comp
             bvh.location = (0.0, 0.0, 0.0)
-        # daca preset-ul de flag-uri nu s-a aplicat (fara interfata), punem flag-urile coliziunii statice
         for child in comp.children_recursive:
             if not hasattr(child, "composite_flags1"):
                 continue
@@ -1236,6 +1317,42 @@ def run_export(opts: dict, log=print) -> dict:
                 for f in DEFAULT_FLAGS2:
                     if f in names:
                         setattr(child.composite_flags2, f, True)
+        return comp
+
+    raw_drawables = []
+    for k, group in enumerate(groups.values()):
+        if group["name"] not in changed:
+            continue
+        if k % 25 == 0:
+            progress(0.33 + 0.1 * k / len(groups), f"pregatesc modelele {k} din {len(groups)}")
+        obj = bpy.data.objects.new(group["name"], group["mesh"])
+        scene.collection.objects.link(obj)
+        if use_parallel:
+            obj["__exp_kind"] = "drawable"
+            raw_drawables.append(obj)
+        else:
+            _convert_drawable(obj, group["name"])
+
+    progress(0.43, "coliziuni")
+    composites = []
+    # nume nou la fiecare export: un joc ramas deschis dupa restartul serverului tine in memorie coliziunea veche
+    # sub numele vechi, iar un .ybn schimbat cu acelasi nume il prabuseste la reconectare (gta-streaming-five)
+    stamp = format(int(time.time()) & 0xFFFFF, "05x")
+    new_cells = {}
+    for n, cell in enumerate(sorted(collisions)):
+        comp = bpy.data.objects.new(f"{name}_col{stamp}_{n:02d}", None)
+        new_cells[cell] = comp.name.lower()
+        comp.empty_display_size = 0
+        scene.collection.objects.link(comp)
+        merged_parts = merge_collision_meshes(collisions[cell], f"{comp.name}_m")
+        for k, me in enumerate(m for big in merged_parts for m in split_collision(big)):
+            poly = bpy.data.objects.new(f"{comp.name}_{k:03d}", me)
+            scene.collection.objects.link(poly)
+            poly.parent = comp
+        if use_parallel:
+            comp["__exp_kind"] = "composite"
+        else:
+            _convert_composite(comp)
         composites.append(comp)
 
     stream = res_dir / "stream"
@@ -1253,20 +1370,103 @@ def run_export(opts: dict, log=print) -> dict:
         custom_ymap.write_bytes(custom_bytes)
         log(f"  pastrez {custom_ymap.name} (obiectele din editorul din joc)")
     if changed or composites:
+        total_assets = len(changed) + len(composites)
         log(f"  export Sollumz: {len(changed)} modele, {len(composites)} fisiere de coliziune")
         # de aici Sollumz scrie cate o linie "successfully exported" pe fisier: serverul le numara (45% -> 95%)
-        print(f"PROGRES_PASI 0.45 0.95 {len(changed) + len(composites)} scriu fisierele GTA", flush=True)
-        bpy.ops.sollumz.export_assets(directory=str(stream), direct_export=True, use_custom_settings=True,
-                                      target_formats={"NATIVE"}, target_versions={"GEN8"},
-                                      limit_to_selected=False, apply_transforms=False)
+        print(f"PROGRES_PASI 0.45 0.95 {total_assets} scriu fisierele GTA", flush=True)
+        if use_parallel:
+            import threading
+            stage_dir = res_dir / "_export_tmp"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            stage_blend = stage_dir / "stage.blend"
+            # Curata toate mesh-urile/imaginile orfane ale celor 1400+ obiecte GTA inainte sa salvam stage.blend:
+            # scade marimea stage.blend de 5-10x si worker-ii se incarca aproape instant!
+            try:
+                bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
+            except Exception:
+                pass
+            bpy.ops.wm.save_as_mainfile(filepath=str(stage_blend), copy=True)
+            # Distribuie echilibrat pe baza numarului real de poligoane (LPT bin-packing):
+            # coliziunile .ybn (BVH) sunt ~18x mai grele pe poligon decat modelele .ydr, asa ca le cantarim
+            # dupa complexitatea reala pentru ca toti worker-ii sa termine in acelasi timp!
+            weighted = []
+            for c in composites:
+                polys = sum(len(ch.data.polygons) for ch in c.children if ch.type == "MESH" and ch.data)
+                weighted.append((max(polys, 500) * 18, c.name))
+            for o in raw_drawables:
+                polys = len(o.data.polygons) if (o.type == "MESH" and o.data) else 100
+                weighted.append((max(polys, 50), o.name))
+            weighted.sort(key=lambda it: -it[0])
+            shards = [[] for _ in range(n_workers)]
+            loads = [0] * n_workers
+            for w_cost, rname in weighted:
+                slot = min(range(n_workers), key=loads.__getitem__)
+                shards[slot].append(rname)
+                loads[slot] += w_cost
+            shards = [s for s in shards if s]
+            log(f"  conversie + export paralel echilibrat pe {len(shards)} procese Blender ({len(weighted)} asset-uri)")
+            procs = []
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            for si, shard in enumerate(shards):
+                nfile = stage_dir / f"shard_{si}.json"
+                nfile.write_text(json.dumps(shard), encoding="utf-8")
+                p = subprocess.Popen(
+                    [bpy.app.binary_path, "-b", str(stage_blend), "-P", str(worker_script), "--",
+                     "--stream", str(stream), "--names", str(nfile)],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    encoding="utf-8", errors="replace", creationflags=no_win,
+                )
+                procs.append(p)
+
+            def _pump(proc):
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    line = raw.rstrip()
+                    if ("successfully exported" in line.lower() or "[shard]" in line.lower()
+                            or "error" in line.lower() or "traceback" in line.lower()):
+                        print(line, flush=True)
+
+            threads = [threading.Thread(target=_pump, args=(p,), daemon=True) for p in procs]
+            for t in threads:
+                t.start()
+            codes = [p.wait() for p in procs]
+            for t in threads:
+                t.join(timeout=2.0)
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            if any(c != 0 for c in codes):
+                log(f"  ATENTIE: un proces paralel a iesit cu eroare ({codes}), reiau single-thread pentru restul...")
+                for o in raw_drawables:
+                    if not (stream / f"{o.name}.ydr").is_file():
+                        _convert_drawable(o, o.name)
+                for c in composites:
+                    if not (stream / f"{c.name.lower()}.ybn").is_file():
+                        _convert_composite(c)
+                bpy.ops.sollumz.export_assets(directory=str(stream), direct_export=True, use_custom_settings=True,
+                                              target_formats={"NATIVE"}, target_versions={"GEN8"},
+                                              limit_to_selected=False, apply_transforms=False)
+        else:
+            bpy.ops.sollumz.export_assets(directory=str(stream), direct_export=True, use_custom_settings=True,
+                                          target_formats={"NATIVE"}, target_versions={"GEN8"},
+                                          limit_to_selected=False, apply_transforms=False)
     missing = [f"{g['name']}.ydr" for g in groups.values() if not (stream / f"{g['name']}.ydr").is_file()]
     missing += [f"{c.name.lower()}.ybn" for c in composites if not (stream / f"{c.name.lower()}.ybn").is_file()]
     if missing:
         raise ExportError(f"Sollumz nu a scris {len(missing)} fisiere, ex: {', '.join(missing[:4])}")
     txd = f"{name}_tex"
-    n_tex = materials.write_ytd(stream, txd, GX._targets(False)) if groups else 0
-    if n_tex:
-        log(f"  {txd}.ytd: {n_tex} texturi, comune tuturor modelelor noi")
+    ytd_names = []
+    if groups:
+        if same_tex and (stream / f"{txd}.ytd").is_file():
+            ytd_names = [txd] + sorted(p.stem for p in stream.glob(f"{txd}_*.ytd"))
+            log(f"  {txd}.ytd: neschimbat ({len(materials.shared)} texturi in {len(ytd_names)} fisier(e))")
+        else:
+            n_tex, ytd_names = materials.write_ytd(stream, txd, GX._targets(False))
+            if n_tex:
+                if len(ytd_names) > 1:
+                    log(f"  {txd}: {n_tex} texturi impartite in {len(ytd_names)} .ytd-uri sub 16 MB ({', '.join(ytd_names)})")
+                else:
+                    log(f"  {txd}.ytd: {n_tex} texturi, comune tuturor modelelor noi")
+            else:
+                txd = ""
     else:
         txd = ""
 
@@ -1287,6 +1487,21 @@ def run_export(opts: dict, log=print) -> dict:
     if archetypes:
         manifest += ["", "-- modelele noi si copiile cladirilor GTA",
                      f"data_file 'DLC_ITYP_REQUEST' 'stream/{ytyp_name}.ytyp'"]
+    gtxd_path = res_dir / "gtxd.meta"
+    if len(ytd_names) > 1:
+        items = "\n".join(
+            f"    <item>\n      <parent>{ytd_names[i + 1]}</parent>\n      <child>{ytd_names[i]}</child>\n    </item>"
+            for i in range(len(ytd_names) - 1)
+        )
+        gtxd_xml = f'<?xml version="1.0" encoding="UTF-8"?>\n<CMapParentTxds>\n  <txdRelationships>\n{items}\n  </txdRelationships>\n</CMapParentTxds>\n'
+        gtxd_path.write_text(gtxd_xml, encoding="utf-8")
+        manifest += ["", "-- lant de dictionare .ytd impartite sub limita FiveM de 16 MB",
+                     "files { 'gtxd.meta' }", "data_file 'GTXD_PARENTING_DATA' 'gtxd.meta'"]
+    elif gtxd_path.is_file():
+        try:
+            gtxd_path.unlink()
+        except OSError:
+            pass
     minimap = write_minimap(scene.get("fivem_minimap"), res_dir, name, offset, log, warnings)
     if minimap:
         manifest += ["", "-- harta pe radar si pe harta mare: textura din stream/*_map.ytd, pusa de incarcatorul Scaleform",

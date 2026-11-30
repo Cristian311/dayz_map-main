@@ -152,11 +152,38 @@
     </div>
 
     <div class="card" v-if="tool === 'area'">
-      <div class="section-title">Ce desenezi</div>
-      <div class="choice" v-for="a in areaTypes" :key="a.id" :class="{on: areaType === a.id}" @click="areaType = a.id">
-        <span class="dot" :style="{background: a.culoare}"></span>{{ a.nume }}
+      <div class="section-title">Mod suprafata</div>
+      <div class="mode-grid">
+        <button v-for="m in areaModes" :key="m.id" class="mode" :class="{on: areaMode === m.id}" @click="setAreaMode(m.id)" :title="m.help">
+          <svg viewBox="0 0 24 24"><path :d="m.icon"/></svg><span>{{ m.name }}</span><kbd>{{ m.key }}</kbd>
+        </button>
       </div>
-      <p class="note" v-if="areaPts">{{ areaPts }} puncte &middot; Enter / dublu-click = gata, click dreapta = un punct inapoi</p>
+      <p class="note">{{ (areaModes.find(m => m.id === areaMode) || {}).help }}</p>
+      <label class="check" v-if="areaMode === 'draw' || areaMode === 'edit'"><input type="checkbox" v-model="areaSnapOn"> Snap (strazi, colturi &amp; suprafete)</label>
+      <template v-if="areaMode === 'split'">
+        <label>Spatiu (pt. strada) <input type="range" min="0" max="40" step="2" v-model.number="areaSplitGap"><b class="val">{{ areaSplitGap }} m</b></label>
+        <div class="row" style="gap:4px;margin-bottom:6px">
+          <button class="mini" :class="{on: areaSplitGap === 0}" @click="areaSplitGap = 0">0 m (lipite)</button>
+          <button class="mini" :class="{on: areaSplitGap === 16}" @click="areaSplitGap = 16">16 m (strada)</button>
+          <button class="mini" :class="{on: areaSplitGap === 24}" @click="areaSplitGap = 24">24 m (artera)</button>
+        </div>
+      </template>
+      <template v-if="areaMode === 'draw' || areaMode === 'fill'">
+        <div class="section-title">Tip suprafata</div>
+        <div class="choice" v-for="a in areaTypes" :key="a.id" :class="{on: areaType === a.id}" @click="areaType = a.id">
+          <span class="dot" :style="{background: a.culoare}"></span>{{ a.nume }}
+        </div>
+      </template>
+      <p class="note" v-if="areaPts">{{ areaPts }} puncte &middot; Enter / dublu-click = gata, click dreapta = inapoi</p>
+      <div class="section-title" v-if="(plan.suprafete || []).length">Pe harta ({{ plan.suprafete.length }})</div>
+      <div v-if="(plan.suprafete || []).length" style="max-height:150px;overflow-y:auto">
+        <div class="choice" v-for="sf in plan.suprafete" :key="sf.id"
+          :class="{on: selArea && selArea.id === sf.id}" @click="focusArea(sf)">
+          <span class="dot" :style="{background: areaColor(sf.tip)}"></span>
+          <span style="flex:1">{{ (areaTypes.find(a => a.id === sf.tip) || {nume: sf.tip}).nume.split(' (')[0] }}</span>
+          <span style="opacity:.6;font-size:11px">{{ polyArea(sf.puncte).toFixed(0) }} m&sup2;</span>
+        </div>
+      </div>
     </div>
 
     <div class="card" v-if="tool === 'terrain'">
@@ -471,7 +498,11 @@
           strazi: harta se intinde pana la ea. Relieful de sub ea il faci cu unealta Teren (T).</p>
         <div class="kv"><div><span>Suprafata</span><b>{{ polyArea(selArea.puncte).toFixed(0) }} m&sup2;</b></div>
           <div><span>Colturi</span><b>{{ selArea.puncte.length }}</b></div></div>
-        <p class="note">Tragi de colturi cu Selecteaza. Parcul, parcarea, terenul de sport si zonele de cladiri stau in cvartalul lor; apa poate fi oriunde.</p>
+        <div class="row" style="gap:6px;margin:6px 0">
+          <button class="mini" style="flex:1" @click="startSplitSelectedArea" title="Taie suprafata in doua bucati separate (cu sau fara spatiu de strada intre ele)">Taie / Separa</button>
+          <button class="mini" style="flex:1" @click="smoothSelArea" title="Rotunjeste colturile pentru coaste sau insule organice">Rotunjeste</button>
+        </div>
+        <p class="note">Trage colturile (snap automat) sau trage punctele <b>+</b> de pe laturi pt. colt nou. <b>Shift+Click</b> pe colt = sterge colt.</p>
         <button class="danger" @click="deleteSel">Sterge suprafata</button>
       </div>
 
@@ -652,6 +683,6 @@
   </footer>
 </div>
 <script src="lib/vue.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>

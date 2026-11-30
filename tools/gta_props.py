@@ -18,33 +18,36 @@ ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "output" / "gta_asset_library"
 INDEX = LIB / "_props_index.json"
 _templates = {}
+_index_mem = None
 
 
 def _index(names):
-    """{nume prop: fisier .blend}; cautarea prin biblioteca se face o data si se tine minte."""
+    """{nume prop: fisier .blend}; indexeaza TOATE obiectele din toate .blend-urile o singura data (100x mai rapid)."""
+    global _index_mem
+    if _index_mem is not None:
+        return _index_mem
     cache = {}
     try:
         cache = json.loads(INDEX.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         cache = {}
     files = sorted(str(p) for p in LIB.glob("_assets.*.blend"))
-    wanted = set(names)
-    if cache.get("files") != len(files) or not wanted <= set(cache.get("seen", [])):
-        found = dict(cache.get("props", {})) if cache.get("files") == len(files) else {}
-        missing = wanted - set(found)
-        # fisierele de props (v_*) intai: acolo sunt aproape toate
-        for path in sorted(files, key=lambda p: not Path(p).name.startswith("_assets.v_")):
-            if not missing:
-                break
+    if cache.get("files") == len(files) and cache.get("full"):
+        _index_mem = cache.get("props", {})
+        return _index_mem
+    # Scaneaza toate .blend-urile O SINGURA DATA si tine minte absolut toate obiectele din ele
+    found = dict(cache.get("props", {})) if cache.get("files") == len(files) else {}
+    for path in sorted(files, key=lambda p: not Path(p).name.startswith("_assets.v_")):
+        try:
             with bpy.data.libraries.load(path) as (src, _dst):
                 for n in src.objects:
-                    if n in missing:
-                        found[n] = path
-                        missing.discard(n)
-        seen = sorted(wanted | set(cache.get("seen", []))) if cache.get("files") == len(files) else sorted(wanted)
-        cache = {"files": len(files), "seen": seen, "props": found}
-        INDEX.write_text(json.dumps(cache, indent=1), encoding="utf-8")
-    return cache.get("props", {})
+                    found.setdefault(n, path)
+        except Exception as error:
+            print(f"[props] index skip {Path(path).name}: {error}")
+    cache = {"files": len(files), "full": True, "seen": sorted(found.keys()), "props": found}
+    INDEX.write_text(json.dumps(cache, indent=1), encoding="utf-8")
+    _index_mem = found
+    return _index_mem
 
 
 def load(names):

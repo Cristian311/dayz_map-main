@@ -13,9 +13,14 @@ import bisect
 import hashlib
 import json
 import math
+import os
 import random
+import re
 import runpy
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -684,31 +689,102 @@ def _smooth(a, b, x):
 
 
 def paint_blend(obj):
-    """Iarba amestecata (Color 2, vezi Materials._terrain): zgomot pe coordonatele lumii, deci placile vecine se
-    continua fara cusatura. Albastru = alta iarba in pete mari (si frunze in loc de pamant); verde = pamant sau
-    frunze, mai rar. Obiectele fara Color 2 (fara iarba amestecata) raman cum sunt."""
+    """Multi-layer AAA terrain & park shader painter (terrain_cb_w_4lyr.sps + Contact AO in Color 1):
+    - Color 2 (4-layer weights):
+        * Blue  = macro/micro variation between lush grass & clover/dry grass (and dirt vs leaves);
+        * Green = dirt/earth/gravel blend driven by: (a) terrain SLOPE (steep hills expose natural earth,
+                  never stretched green grass), (b) proximity to kerbs/walls/pavement (natural worn edges),
+                  and (c) multi-octave world-space noise (seamless across neighbouring blocks).
+    - Color 1 (GTA V vertex lighting / AO):
+        * Soft ambient occlusion along wall bases, stone kerbs, steps and hollows + subtle macro light variation
+          so parks and hills look organic instead of uniform flat tiling."""
     from mathutils import noise as mnoise
     me = obj.data
-    col = me.color_attributes.get("Color 2")
-    if col is None or not me.loops:
+    col2 = me.color_attributes.get("Color 2")
+    if not me.loops or not me.vertices:
         return
     mw = obj.matrix_world
-    co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+    n_verts = len(me.vertices)
+    co = np.empty(n_verts * 3, dtype=np.float32)
     me.vertices.foreach_get("co", co)
-    vb, vg = [], []
-    for p in co.reshape(-1, 3):
-        w = mw @ Vector(p)
-        big = mnoise.noise(Vector((w.x / 30.0, w.y / 30.0, 1.7))) + 0.4 * mnoise.noise(Vector((w.x / 9.0, w.y / 9.0, 4.1)))
-        dirt = mnoise.noise(Vector((w.x / 17.0, w.y / 17.0, 8.3))) + 0.35 * mnoise.noise(Vector((w.x / 5.0, w.y / 5.0, 2.9)))
-        vb.append(_smooth(-0.05, 0.45, big))
-        vg.append(_smooth(0.3, 0.7, dirt) * 0.85)
+    pts = co.reshape(-1, 3)
+
+    # Identify vertices adjacent to hard edges (kerbs, walls, pavement, gazebo steps) for edge wear + contact AO
+    edge_near = np.zeros(n_verts, dtype=np.float32)
+    wall_base = np.zeros(n_verts, dtype=np.float32)
+    slot_names = [(s.material.name.lower() if s.material else "") for s in obj.material_slots]
+    if me.polygons and slot_names:
+        for poly in me.polygons:
+            mname = slot_names[poly.material_index] if poly.material_index < len(slot_names) else ""
+            is_hard = any(k in mname for k in ("bordura", "trotuar", "soclu", "asfalt"))
+            is_wall = abs(poly.normal.z) < 0.45
+            if is_hard or is_wall:
+                for vi_ in poly.vertices:
+                    if is_hard:
+                        edge_near[vi_] = 1.0
+                    if is_wall:
+                        wall_base[vi_] = 1.0
+
+    # Vertex normals for slope-based dirt/earth exposure
+    nrm = np.empty(n_verts * 3, dtype=np.float32)
+    me.vertices.foreach_get("normal", nrm)
+    nz = np.abs(nrm.reshape(-1, 3)[:, 2])
+
+    vb = np.zeros(n_verts, dtype=np.float32)
+    vg = np.zeros(n_verts, dtype=np.float32)
+    ao = np.ones(n_verts, dtype=np.float32)
+
+    for idx in range(n_verts):
+        w = mw @ Vector(pts[idx])
+        # Multi-octave seamless world noise (macro patches + medium detail + fine organic breakup)
+        n_macro = mnoise.noise(Vector((w.x / 34.0, w.y / 34.0, 1.7)))
+        n_med = mnoise.noise(Vector((w.x / 11.0, w.y / 11.0, 4.1)))
+        n_fine = mnoise.noise(Vector((w.x / 4.2, w.y / 4.2, 7.3)))
+        big = n_macro + 0.45 * n_med + 0.2 * n_fine
+
+        n_dirt = (
+            mnoise.noise(Vector((w.x / 18.0, w.y / 18.0, 8.3)))
+            + 0.42 * mnoise.noise(Vector((w.x / 5.5, w.y / 5.5, 2.9)))
+        )
+
+        # Slope exposure: >18 deg starts revealing natural dirt/gravel blend
+        slope = max(0.0, 1.0 - float(nz[idx]))
+        slope_dirt = _smooth(0.04, 0.28, slope) * 0.88
+        edge_dirt = float(edge_near[idx]) * (0.35 + 0.25 * _smooth(-0.3, 0.4, n_fine))
+        noise_dirt = _smooth(0.22, 0.68, n_dirt) * 0.78
+
+        vb[idx] = _smooth(-0.18, 0.48, big)
+        vg[idx] = min(0.95, max(noise_dirt, slope_dirt, edge_dirt))
+
+        # Contact AO: darken creases at wall bases & kerbs + subtle sunlit macro modulation
+        base_ao = 0.88 + 0.10 * _smooth(-0.5, 0.5, n_macro)
+        if wall_base[idx] > 0.5:
+            base_ao *= 0.68
+        elif edge_near[idx] > 0.5:
+            base_ao *= 0.84
+        ao[idx] = max(0.48, min(1.0, base_ao))
+
     vi = np.empty(len(me.loops), dtype=np.int32)
     me.loops.foreach_get("vertex_index", vi)
-    rgba = np.zeros((len(me.loops), 4), dtype=np.float32)
-    rgba[:, 2] = np.array(vb, dtype=np.float32)[vi]
-    rgba[:, 1] = np.array(vg, dtype=np.float32)[vi]
-    rgba[:, 3] = 1.0
-    col.data.foreach_set("color_srgb", rgba.ravel())
+
+    if col2 is not None:
+        rgba2 = np.zeros((len(me.loops), 4), dtype=np.float32)
+        rgba2[:, 2] = vb[vi]
+        rgba2[:, 1] = vg[vi]
+        rgba2[:, 3] = 1.0
+        col2.data.foreach_set("color_srgb", rgba2.ravel())
+
+    # Bake Contact AO + subtle organic variation into Color 1 (used by GTA V shaders natively!)
+    col1 = me.color_attributes.get("Color 1")
+    if col1 is None:
+        col1 = me.color_attributes.new(name="Color 1", type="BYTE_COLOR", domain="CORNER")
+    ao_l = ao[vi]
+    rgba1 = np.ones((len(me.loops), 4), dtype=np.float32)
+    rgba1[:, 0] = ao_l
+    rgba1[:, 1] = ao_l
+    rgba1[:, 2] = ao_l * 0.98
+    rgba1[:, 3] = 1.0
+    col1.data.foreach_set("color_srgb", rgba1.ravel())
 
 
 # ------------------------------------------------------------------------------------------ murdarie pe cladiri
@@ -937,7 +1013,15 @@ def main():
     ap.add_argument("--texturi", default="")
     # deschis cu .blend-ul generat inainte: reface doar strazile / cvartalele / terenul schimbate (vezi unit())
     ap.add_argument("--incremental", action="store_true")
+    ap.add_argument("--draft", action="store_true", help="Mod rapid: fara uzura asfalt, pete iarba, mobilier stradal si murdarie")
+    # mod worker intern pentru generare paralela pe mai multe procese Blender
+    ap.add_argument("--only-roads", default="")
+    ap.add_argument("--only-blocks", default="")
+    ap.add_argument("--shard-out", default="")
+    ap.add_argument("--shard-meta", default="")
     a = ap.parse_args(argv)
+    worker_mode = bool(a.only_roads or a.only_blocks)
+    draft_mode = bool(a.draft)
     t0 = time.time()
     path = Path(a.plan)
     plan = json.loads(path.read_text(encoding="utf-8"))
@@ -954,24 +1038,51 @@ def main():
     progress(0.03, "strazi si intersectii")
 
     # inaltimea strazii celei mai apropiate (fata cladirilor) si a solului din cvartale; podurile si tunelurile
-    # nu conteaza (trec pe deasupra / pe dedesubt)
+    # nu conteaza (trec pe deasupra / pe dedesubt). Indexare spatiala 40x40 m -> ~30x mai rapid decat scanarea completa.
     sol = [r for r in A["roads"].values() if r["nivel"] == "sol"]
     S = np.array([[p[0], p[1], p[2]] for r in sol for p in r["samples"]]
                  + [[j["x"], j["y"], j["z"]] for j in A["junctions"].values() if j["nivel"] == "sol"] or [[0.0, 0.0, 0.0]])
+    _SC = 40.0
+    _s_bins = {}
+    for _si in range(len(S)):
+        _key = (int(math.floor(S[_si, 0] / _SC)), int(math.floor(S[_si, 1] / _SC)))
+        _s_bins.setdefault(_key, []).append(_si)
+    _s_grid = {k: S[np.array(v, dtype=np.int32)] for k, v in _s_bins.items()}
 
     def street(x, y):
+        cx, cy = int(math.floor(x / _SC)), int(math.floor(y / _SC))
+        best_d2 = float("inf")
+        best_z = 0.0
+        for gx in (cx - 1, cx, cx + 1):
+            for gy in (cy - 1, cy, cy + 1):
+                arr = _s_grid.get((gx, gy))
+                if arr is None:
+                    continue
+                d2 = (arr[:, 0] - x) ** 2 + (arr[:, 1] - y) ** 2
+                i = int(np.argmin(d2))
+                v = float(d2[i])
+                if v < best_d2:
+                    best_d2 = v
+                    best_z = float(arr[i, 2])
+        if best_d2 < _SC * _SC:
+            return best_z, math.sqrt(best_d2)
         d2 = (S[:, 0] - x) ** 2 + (S[:, 1] - y) ** 2
         i = int(np.argmin(d2))
         return float(S[i, 2]), math.sqrt(float(d2[i]))
 
     def ground(x, y):
-        """Solul cvartalelor: langa strazi exact la nivelul lor, spre interior terenul interpolat."""
+        """Solul cvartalelor: langa strazi (d <= 16m) ramane lin la cota trotuarului ca loturile de cladiri sa nu
+        aiba pante bruste; spre centrul parcurilor si zonelor mari urca domol spre terenul natural."""
         zs, d = street(x, y)
-        w = min(max((d - 8.0) / 20.0, 0.0), 1.0)
+        w = min(max((d - 16.0) / 36.0, 0.0), 1.0)
+        # Curba smoothstep pentru tranzitie fara cute intre zona de trotuar si interior
+        w = w * w * (3.0 - 2.0 * w)
         g = zs * (1 - w) + G.height(grid, x, y) * w
-        # in interiorul cvartalului solul nu se departeaza cu mai mult de 3 m de strada: un punct de altitudine
-        # de 16 m langa strazi la 0 facea un deal peste case (dealurile adevarate se fac ridicand strazile)
-        return zs + max(-3.0, min(3.0, g - zs))
+        # Langa cladiri (d < 28m): maxim +/-0.55m ca sa dispara soclurile uriase plutitoare;
+        # spre interiorul parcurilor mari (d > 42m): urca domol pana la +/-1.6m
+        t_open = min(max((d - 24.0) / 22.0, 0.0), 1.0)
+        lim = 0.55 + 1.05 * t_open
+        return zs + max(-lim, min(lim, g - zs))
 
     waters = [s["poligon"] for s in A["suprafete"] if s["tip"] == "apa"]
     # malul fiecarei ape: "chei" (beton), "plaja" (nisip care intra lin in apa), "natural" (mal cu iarba in panta)
@@ -1095,18 +1206,20 @@ def main():
         colls[coll].objects.link(obj)
         return obj
 
-    wear_default = plan.get("uzura") or "normala"
+    wear_default = "niciuna" if draft_mode else (plan.get("uzura") or "normala")
 
     def wear_obj(name, draw):
         """Uzura asfaltului: obiect separat, fara coliziune, incarcat doar de aproape (ca decalurile jocului)."""
+        if draft_mode:
+            return None
         obj = add("Strazi", name + "_uzura", draw, "uzura")
         if obj is not None:
             obj["fivem_lod"] = 120.0
             obj["fivem_fara_coliziune"] = True
         return obj
 
-    pete_default = plan.get("pete") or "normala"
-    grime_default = plan.get("murdarie") or "normala"
+    pete_default = "niciuna" if draft_mode else (plan.get("pete") or "normala")
+    grime_default = "niciuna" if draft_mode else (plan.get("murdarie") or "normala")
     # cate pete pe iarba / cata murdarie pe cladiri: ale orasului, sau din marcajul de zona al cvartalului (editorul
     # web, cardul Cvartal); do_block le pune pe ale cvartalului inainte sa-l faca
     cur = {"pete": WEAR.get(pete_default, 1.0), "murdarie": WEAR.get(grime_default, 1.0)}
@@ -1116,6 +1229,8 @@ def main():
 
     def spots_obj(name, poly, seed, holes=(), inner=()):
         """Petele de pe iarba unei suprafete: obiect separat, ca uzura (fara coliziune, doar de aproape)."""
+        if draft_mode:
+            return None
         def skip(x, y):
             return (in_water(x, y) or any(G.inside((x, y), h) for h in holes)
                     or any(near_line((x, y), pts, W / 2 + 1.5) for pts, W in inner)
@@ -1127,16 +1242,105 @@ def main():
             obj["fivem_fara_coliziune"] = True
         return obj
 
+    # ---- helperi pentru executia paralela pe 6 procese Blender (strazi si cvartale)
+    n_workers = min(6, max(1, (os.cpu_count() or 4) - 1))
+    can_parallel = (not worker_mode and n_workers >= 2 and bool(bpy.app.binary_path))
+
+    def _save_worker_shard(extra_meta=None):
+        obj_colls = {}
+        for cname, coll in colls.items():
+            for o in coll.objects:
+                obj_colls[o.name] = cname
+        meta_out = {"units": units, "obj_colls": obj_colls, "stats": stats}
+        if extra_meta:
+            meta_out.update(extra_meta)
+        Path(a.shard_meta).write_text(json.dumps(meta_out, separators=(",", ":")), encoding="utf-8")
+        bpy.ops.wm.save_as_mainfile(filepath=str(Path(a.shard_out)), copy=True)
+
+    def _append_shard(shard_blend: Path, shard_meta: Path):
+        meta = json.loads(shard_meta.read_text(encoding="utf-8"))
+        obj_colls = meta.get("obj_colls") or {}
+        names_order = list(obj_colls.keys())
+        existing_mats = set(bpy.data.materials.keys())
+        existing_meshes = set(bpy.data.meshes.keys())
+        if names_order:
+            with bpy.data.libraries.load(str(shard_blend), link=False) as (data_from, data_to):
+                avail = set(data_from.objects)
+                names_order = [n for n in names_order if n in avail]
+                data_to.objects = list(names_order)
+            for orig_name, obj in zip(names_order, data_to.objects):
+                if obj is None:
+                    continue
+                cname = obj_colls.get(orig_name, "Cladiri")
+                target_coll = colls.get(cname) or colls["Cladiri"]
+                if obj.name not in target_coll.objects:
+                    target_coll.objects.link(obj)
+                # Deduplica mesh-urile GTA partajate si materialele aduse din shard-uri
+                if obj.type == "MESH" and obj.data is not None:
+                    me = obj.data
+                    base_me = re.sub(r"\.\d{3,}$", "", me.name)
+                    if me.name not in existing_meshes and base_me in existing_meshes and me.get("sz_asset_archetype_info"):
+                        old_me = me
+                        obj.data = bpy.data.meshes[base_me]
+                        if old_me.users == 0:
+                            bpy.data.meshes.remove(old_me)
+                        me = obj.data
+                    for mi in range(len(me.materials)):
+                        mat = me.materials[mi]
+                        if mat is None or mat.name in existing_mats:
+                            continue
+                        base_m = re.sub(r"\.\d{3,}$", "", mat.name)
+                        if base_m in existing_mats:
+                            me.materials[mi] = bpy.data.materials[base_m]
+            for mat in list(bpy.data.materials):
+                if mat.name not in existing_mats and mat.users == 0:
+                    bpy.data.materials.remove(mat)
+            for img in list(bpy.data.images):
+                if img.users == 0:
+                    bpy.data.images.remove(img)
+        return meta
+
+    def _run_parallel_shards(flag: str, shard_payloads: list, label: str):
+        tmp_dir = Path(a.out) / f"_gen_tmp_{name}_{flag.strip('-')}"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        procs = []
+        outputs = []
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        print(f"ORAS {label}: paralel pe {len(shard_payloads)} procese Blender", flush=True)
+        for si, payload in enumerate(shard_payloads):
+            spec_p = tmp_dir / f"spec_{si}.json"
+            blend_p = tmp_dir / f"shard_{si}.blend"
+            meta_p = tmp_dir / f"meta_{si}.json"
+            spec_p.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+            cmd = [
+                bpy.app.binary_path, "-b", "-P", str(Path(__file__).resolve()), "--",
+                "--plan", str(path), "--out", str(a.out), "--seed", str(seed), "--texturi", str(tex),
+                flag, str(spec_p), "--shard-out", str(blend_p), "--shard-meta", str(meta_p),
+            ]
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 encoding="utf-8", errors="replace", creationflags=no_win)
+            procs.append(p)
+            outputs.append((blend_p, meta_p))
+
+        def _pump(proc):
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.rstrip()
+                if line.startswith("ORAS ") or "error" in line.lower() or "traceback" in line.lower():
+                    print(line, flush=True)
+
+        threads = [threading.Thread(target=_pump, args=(p,), daemon=True) for p in procs]
+        for t in threads:
+            t.start()
+        codes = [p.wait() for p in procs]
+        for t in threads:
+            t.join(timeout=2.0)
+        ok = all(c == 0 and bp.is_file() and mp.is_file() for c, (bp, mp) in zip(codes, outputs))
+        return ok, outputs, tmp_dir
+
     # ---- strazi, intersectii, poduri
-    for rid, R in A["roads"].items():
-        ends = (R["a"] not in A["junctions"], R["b"] not in A["junctions"])
-        label = f"{'pod' if R['nivel'] == 'pod' else 'tunel' if R['nivel'] == 'tunel' else 'strada'}_{rid}"
-        # R["T"] = profilul strazii, cu benzile schimbate pe strada asta din editor (latime reala)
-        unit(f"road:{rid}", (R, ends, wear_default),
-             lambda R=R, ends=ends, label=label, rid=rid: noval(
-                 add("Strazi", label, lambda m: road_mesh(m, R, R["T"], *ends), "strada"),
-                 wear_obj(label, lambda m: road_wear(m, R, R["T"], R.get("marcaje") or {}, ends, rid,
-                                                     wear_default))))
     def bend_strips(J):
         """Marcajele care continua peste un cot (doua strazi): profilul strazii, sau doar linia galbena din
         mijloc daca cele doua strazi au profiluri diferite."""
@@ -1152,46 +1356,129 @@ def main():
             strips = [s for s in strips if s[3] == "marcaj_galben"]
         return strips
 
-    for nid, J in A["junctions"].items():
-        strips = bend_strips(J)
-        # intersectia e cat de uzata e cea mai uzata strada care intra in ea
-        jf = max([wear_level(A["roads"][arm["road"]].get("marcaje"), wear_default) for arm in J["brate"]] or [0.0])
-        unit(f"junction:{nid}", (J, strips, jf),
-             lambda J=J, strips=strips, nid=nid, jf=jf: noval(
-                 add("Strazi", f"intersectie_{nid}", lambda m: junction_mesh(m, J, strips), "strada"),
-                 wear_obj(f"intersectie_{nid}", lambda m: junction_wear(m, J, jf, nid))))
+    if a.only_roads:
+        spec = json.loads(Path(a.only_roads).read_text(encoding="utf-8"))
+        for rid in spec.get("roads", []):
+            R = A["roads"][rid]
+            ends = (R["a"] not in A["junctions"], R["b"] not in A["junctions"])
+            label = f"{'pod' if R['nivel'] == 'pod' else 'tunel' if R['nivel'] == 'tunel' else 'strada'}_{rid}"
+            unit(f"road:{rid}", (R, ends, wear_default),
+                 lambda R=R, ends=ends, label=label, rid=rid: noval(
+                     add("Strazi", label, lambda m: road_mesh(m, R, R["T"], *ends), "strada"),
+                     wear_obj(label, lambda m: road_wear(m, R, R["T"], R.get("marcaje") or {}, ends, rid,
+                                                         wear_default))))
+        for nid in spec.get("junctions", []):
+            J = A["junctions"][nid]
+            strips = bend_strips(J)
+            jf = max([wear_level(A["roads"][arm["road"]].get("marcaje"), wear_default) for arm in J["brate"]] or [0.0])
+            unit(f"junction:{nid}", (J, strips, jf),
+                 lambda J=J, strips=strips, nid=nid, jf=jf: noval(
+                     add("Strazi", f"intersectie_{nid}", lambda m: junction_mesh(m, J, strips), "strada"),
+                     wear_obj(f"intersectie_{nid}", lambda m: junction_wear(m, J, jf, nid))))
+        _save_worker_shard()
+        return
 
-    def pillars(m):
-        for R in A["roads"].values():
-            if R["nivel"] != "pod":
-                continue
-            smp = R["samples"]
-            span = R["s1"] - R["s0"]
-            k = max(1, int(span / 22.0))
-            for i in range(1, k):
-                s = smp[int(len(smp) * i / k)]
-                x, y, z = s[0], s[1], s[2]
-                zg = G.height(grid, x, y)
-                if z - DECK - zg < 2.0:
+    if not a.only_blocks:
+        todo_roads = []
+        todo_juncs = []
+        for rid, R in A["roads"].items():
+            ends = (R["a"] not in A["junctions"], R["b"] not in A["junctions"])
+            key = f"road:{rid}"
+            h = digest((R, ends, wear_default))
+            old = old_units.get(key)
+            names = by_unit.get(key, [])
+            if inc and old and old.get("hash") == h and all(n in bpy.data.objects for n in names):
+                by_unit.pop(key, None)
+                units[key] = old
+                stats["pastrate"] += 1
+            else:
+                todo_roads.append(rid)
+        for nid, J in A["junctions"].items():
+            strips = bend_strips(J)
+            jf = max([wear_level(A["roads"][arm["road"]].get("marcaje"), wear_default) for arm in J["brate"]] or [0.0])
+            key = f"junction:{nid}"
+            h = digest((J, strips, jf))
+            old = old_units.get(key)
+            names = by_unit.get(key, [])
+            if inc and old and old.get("hash") == h and all(n in bpy.data.objects for n in names):
+                by_unit.pop(key, None)
+                units[key] = old
+                stats["pastrate"] += 1
+            else:
+                todo_juncs.append(nid)
+
+        roads_done_parallel = False
+        if can_parallel and (len(todo_roads) + len(todo_juncs)) >= 24:
+            for rid in todo_roads:
+                drop(by_unit.pop(f"road:{rid}", []))
+            for nid in todo_juncs:
+                drop(by_unit.pop(f"junction:{nid}", []))
+            r_shards = [{"roads": [], "junctions": []} for _ in range(n_workers)]
+            for idx, rid in enumerate(todo_roads):
+                r_shards[idx % n_workers]["roads"].append(rid)
+            for idx, nid in enumerate(todo_juncs):
+                r_shards[idx % n_workers]["junctions"].append(nid)
+            r_shards = [s for s in r_shards if s["roads"] or s["junctions"]]
+            ok_r, r_outs, r_tmp = _run_parallel_shards("--only-roads", r_shards,
+                                                       f"strazi ({len(todo_roads)} strazi, {len(todo_juncs)} intersectii)")
+            if ok_r:
+                for bp, mp in r_outs:
+                    mdata = _append_shard(bp, mp)
+                    units.update(mdata.get("units") or {})
+                    stats["refacute"] += int((mdata.get("stats") or {}).get("refacute", 0))
+                roads_done_parallel = True
+            shutil.rmtree(r_tmp, ignore_errors=True)
+
+        if not roads_done_parallel:
+            for rid in todo_roads:
+                R = A["roads"][rid]
+                ends = (R["a"] not in A["junctions"], R["b"] not in A["junctions"])
+                label = f"{'pod' if R['nivel'] == 'pod' else 'tunel' if R['nivel'] == 'tunel' else 'strada'}_{rid}"
+                unit(f"road:{rid}", (R, ends, wear_default),
+                     lambda R=R, ends=ends, label=label, rid=rid: noval(
+                         add("Strazi", label, lambda m: road_mesh(m, R, R["T"], *ends), "strada"),
+                         wear_obj(label, lambda m: road_wear(m, R, R["T"], R.get("marcaje") or {}, ends, rid,
+                                                             wear_default))))
+            for nid in todo_juncs:
+                J = A["junctions"][nid]
+                strips = bend_strips(J)
+                jf = max([wear_level(A["roads"][arm["road"]].get("marcaje"), wear_default) for arm in J["brate"]] or [0.0])
+                unit(f"junction:{nid}", (J, strips, jf),
+                     lambda J=J, strips=strips, nid=nid, jf=jf: noval(
+                         add("Strazi", f"intersectie_{nid}", lambda m: junction_mesh(m, J, strips), "strada"),
+                         wear_obj(f"intersectie_{nid}", lambda m: junction_wear(m, J, jf, nid))))
+
+        def pillars(m):
+            for R in A["roads"].values():
+                if R["nivel"] != "pod":
                     continue
-                if street(x, y)[1] < 13.0:       # nu pe strada de dedesubt
-                    continue
-                obox(m, (x, y), (s[3], s[4]), 1.4, 2 * R["W"] * 0.55, zg - 1.0, z - DECK, "soclu")
-        for J in A["junctions"].values():
-            if J["nivel"] == "pod":
-                zg = G.height(grid, J["x"], J["y"])
-                obox(m, (J["x"], J["y"]), (1.0, 0.0), 2.6, 2.6, zg - 1.0, J["z"] - DECK, "soclu")
-    unit("pillars", ([R for R in A["roads"].values() if R["nivel"] == "pod"],
-                     [J for J in A["junctions"].values() if J["nivel"] == "pod"], grid_sig, street_sig),
-         lambda: noval(add("Strazi", "poduri_piloni", pillars, "strada")))
-    print(f"ORAS strazi: {len(A['roads'])} strazi, {len(A['junctions'])} intersectii, "
-          f"{len(A['pasaje'])} pasaje ({time.time() - t0:.0f} s)")
-    progress(0.07, "mobilier stradal")
-    if plan.get("mobilier", True):
-        def furniture():
-            n = street_furniture(colls["Mobilier stradal"], A, types, random.Random(seed + 5))
-            print(f"ORAS mobilier stradal: {n} obiecte ({time.time() - t0:.0f} s)")
-        unit("furniture", (A["roads"], A["junctions"], types), furniture)
+                smp = R["samples"]
+                span = R["s1"] - R["s0"]
+                k = max(1, int(span / 22.0))
+                for i in range(1, k):
+                    s = smp[int(len(smp) * i / k)]
+                    x, y, z = s[0], s[1], s[2]
+                    zg = G.height(grid, x, y)
+                    if z - DECK - zg < 2.0:
+                        continue
+                    if street(x, y)[1] < 13.0:       # nu pe strada de dedesubt
+                        continue
+                    obox(m, (x, y), (s[3], s[4]), 1.4, 2 * R["W"] * 0.55, zg - 1.0, z - DECK, "soclu")
+            for J in A["junctions"].values():
+                if J["nivel"] == "pod":
+                    zg = G.height(grid, J["x"], J["y"])
+                    obox(m, (J["x"], J["y"]), (1.0, 0.0), 2.6, 2.6, zg - 1.0, J["z"] - DECK, "soclu")
+        unit("pillars", ([R for R in A["roads"].values() if R["nivel"] == "pod"],
+                         [J for J in A["junctions"].values() if J["nivel"] == "pod"], grid_sig, street_sig),
+             lambda: noval(add("Strazi", "poduri_piloni", pillars, "strada")))
+        print(f"ORAS strazi: {len(A['roads'])} strazi, {len(A['junctions'])} intersectii, "
+              f"{len(A['pasaje'])} pasaje ({time.time() - t0:.0f} s)")
+        progress(0.07, "mobilier stradal")
+        if plan.get("mobilier", True) and not draft_mode:
+            def furniture():
+                n = street_furniture(colls["Mobilier stradal"], A, types, random.Random(seed + 5))
+                print(f"ORAS mobilier stradal: {n} obiecte ({time.time() - t0:.0f} s)")
+            unit("furniture", (A["roads"], A["junctions"], types), furniture)
     progress(0.1, "cvartale")
 
     # ---- cladiri puse de mana (le ocolesc si cvartalele)
@@ -1201,8 +1488,8 @@ def main():
         front = (math.cos(ang), math.sin(ang))
         nn = (-front[0], -front[1])
         tt = G.right(nn)
-        if k.get("tip") == "gta":
-            w, d = float(k.get("w", 12.0)), float(k.get("d", 12.0))
+        if k.get("tip") in ("gta", "custom_mesh"):
+            w, d = float(k.get("w", 14.0)), float(k.get("d", 14.0))
         else:
             q = k.get("p", {})
             tip = q.get("tip", "bloc") if q.get("tip") in gen["DEFAULTS"] else "bloc"
@@ -1244,22 +1531,73 @@ def main():
         return fresh
 
     def place_building(b, p=None):
+        q_spec = p or b.get("p") or {}
+        if q_spec.get("tip") == "gta" and q_spec.get("m"):
+            model = str(q_spec["m"])
+            if not props["load"]([model]):
+                print(f"ORAS avertisment: cladirea GTA {model} nu e in biblioteca (o sar)")
+                return None
+            tmpl = props["_templates"][model]
+            bbx = [v[0] for v in tmpl.bound_box]
+            bby = [v[1] for v in tmpl.bound_box]
+            bbz = [v[2] for v in tmpl.bound_box]
+            rz = G.angle(b["n"]) - math.pi / 2
+            lx, ly = (min(bbx) + max(bbx)) / 2, (min(bby) + max(bby)) / 2
+            ox = b["c"][0] - (lx * math.cos(rz) - ly * math.sin(rz))
+            oy = b["c"][1] - (lx * math.sin(rz) + ly * math.cos(rz))
+            zf = max(ground(*pt) for pt in list(b["R"]) + [b["c"]]) - 0.1
+            low = min(ground(*pt) for pt in b["R"])
+            obj = props["place"](colls["Cladiri"], model, ox, oy, zf + ZS - min(bbz), rz)
+            if obj is not None:
+                obj["harta_tip"] = "cladire"
+                # Soclu arhitectural cu bordura de piatra dedesubt pe pante (adanc ca sa nu pluteasca niciodata)
+                if zf - low > 0.12:
+                    fm = gen["Mesh"](materials)
+                    depth = max(1.4, (zf - low) + 1.5)
+                    hw, hd = b["w"] / 2, b["d"] / 2
+                    fm.box(-hw, -hd, -depth, hw, hd, 0.02, "soclu")
+                    fm.box(-hw - 0.12, -hd - 0.12, -0.14, hw + 0.12, hd + 0.12, 0.04, "bordura")
+                    base = fm.to_object(f"{obj.name}_fundatie")
+                    base["harta_tip"] = "fundatie"
+                    base.location = (b["c"][0], b["c"][1], zf + ZS)
+                    base.rotation_euler.z = rz
+                    colls["Cladiri"].objects.link(base)
+            count[0] += 1
+            foot.append(b["R"])
+            foot_info.append({"x": round(b["c"][0], 1), "y": round(b["c"][1], 1),
+                              "r": round(math.degrees(math.atan2(-b["n"][1], -b["n"][0])), 1),
+                              "tip": "gta", "m": model, "w": round(b["w"], 1), "d": round(b["d"], 1),
+                              "etaje": int(q_spec.get("etaje", 2)), "comercial": True})
+            return obj
         obj, _inside = gen["build"](p or b["p"])
         colls["Cladiri"].objects.link(obj)
         front = G.sub(b["c"], G.mul(b["n"], b["d"] / 2))
+        # casele / vilele au veranda (prispa) in fata cu ~2.4m: verificam terenul si extindem fundatia si sub ea
+        # ca veranda sa nu pluteasca in aer pe panta
+        b_tip = (p or b.get("p") or {}).get("tip", "")
+        porch_ext = 2.6 if b_tip in ("casa", "vila") else 0.0
+        front_p = G.sub(front, G.mul(b["n"], porch_ext)) if porch_ext else front
         # pe strada in panta: la coltul din fata cel mai inalt (altfel acela intra sub trotuar); pe partea de jos se
         # vede soclul (fundatia de mai jos), ca in joc
         side = G.mul((-b["n"][1], b["n"][0]), b["w"] / 2)
-        zf = max(street(*p)[0] for p in (front, G.add(front, side), G.sub(front, side)))
-        # pe panta care urca dinspre strada: casa sta pe teren (in fata se vede soclul), nu ingropata in deal
-        zf = max(zf, max(ground(*pt) for pt in list(b["R"]) + [b["c"]]) - 0.2)
+        check_pts = list(b["R"]) + [b["c"]]
+        if porch_ext:
+            check_pts += [front_p, G.add(front_p, side), G.sub(front_p, side)]
+        z_front = max(street(*pt)[0] for pt in (front, G.add(front, side), G.sub(front, side)))
+        # pe panta care urca dinspre strada: casa sta pe teren, dar limitam ridicarea fata de trotuarul din fata
+        # la +0.65m ca intrarea sa ramana accesibila si sa nu apara socluri uriase plutitoare
+        z_lot = max(ground(*pt) for pt in check_pts) - 0.12
+        zf = max(z_front, min(z_lot, z_front + 0.65))
         obj.location = (b["c"][0], b["c"][1], zf + ZS)
         obj.rotation_euler.z = G.angle(b["n"]) - math.pi / 2
-        low = min(ground(*pt) for pt in b["R"])
-        wm = bpy.data.materials.get(obj.get("perete_mat", ""))
-        ws = float(obj.get("perete_scala", 3.0))
-        fm = gen["Mesh"](type("WallOnly", (), {"get": lambda self, role: (wm, ws)})() if wm else materials)
-        fm.box(-b["w"] / 2, -b["d"] / 2, -(zf - low + 0.6), b["w"] / 2, b["d"] / 2, 0.0, "soclu")
+        low = min(ground(*pt) for pt in check_pts)
+        # Soclu arhitectural curat (piatra/beton 'soclu' + coronament 'bordura'), extins adanc sub panta
+        fm = gen["Mesh"](materials)
+        y_front = -b["d"] / 2 - porch_ext
+        hw = b["w"] / 2
+        depth = max(1.4, (zf - low) + 1.5)
+        fm.box(-hw, y_front, -depth, hw, b["d"] / 2, 0.0, "soclu")
+        fm.box(-hw - 0.12, y_front - 0.12, -0.14, hw + 0.12, b["d"] / 2 + 0.12, 0.02, "bordura")
         base = fm.to_object(obj.name + "_fundatie")
         base["harta_tip"] = "fundatie"
         colls["Cladiri"].objects.link(base)
@@ -1293,8 +1631,8 @@ def main():
     road_boxes = {}     # strada -> (puncte, dreptunghiul lor): testul "punct in cvartal" doar unde se pot atinge
 
     def inner_roads(poly):
-        """Strazile de la sol care intra in cvartal fara sa-l imparta (fundaturi, bucle): (puncte, jumatate de
-        latime cu trotuar). Cele de pe margine au axul in afara poligonului, deci nu intra."""
+        """Strazile si intersectiile de la sol care intra in cvartal fara sa-l imparta (fundaturi, bucle):
+        (puncte, jumatate de latime cu trotuar). Cele de pe margine au axul in afara poligonului, deci nu intra."""
         out = []
         px, py = [p[0] for p in poly], [p[1] for p in poly]
         x0, y0, x1, y1 = min(px), min(py), max(px), max(py)
@@ -1311,16 +1649,41 @@ def main():
                 continue
             if any(x0 <= p[0] <= x1 and y0 <= p[1] <= y1 and G.inside(p, poly) for p in pts):
                 out.append((pts, r["W"]))
+        # Intersectiile din interiorul cvartalului (ex. noduri la capat de fundatura / bucla):
+        # fara ele, strazile se opreau la trecerea de pietoni si placa de iarba acoperea centrul intersectiei.
+        for J in A["junctions"].values():
+            if J.get("nivel") != "sol":
+                continue
+            jx, jy = J["x"], J["y"]
+            if jx < x0 - 20.0 or jx > x1 + 20.0 or jy < y0 - 20.0 or jy > y1 + 20.0:
+                continue
+            jpts = list(J["asfalt"]) + [p for w in J["trotuare"] for p in w["poligon"]]
+            if not G.inside((jx, jy), poly) and not any(G.inside(p, poly) for p in jpts):
+                continue
+            jr = max((math.hypot(p[0] - jx, p[1] - jy) for p in jpts), default=10.0) + 0.5
+            out.append(([(jx, jy), (jx + 0.01, jy)], jr))
+            for arm in J.get("brate", []):
+                E = arm.get("E")
+                if E:
+                    aw = float(arm.get("h", 4.0)) + float(arm.get("s", 3.0)) + 0.5
+                    out.append(([(jx, jy), (E[0], E[1])], aw))
         return out
 
     def plate(poly, role, obj_name, holes=(), cut=False, z=ZS, inner=()):
+        # extindem placa cvartalului cu 1.2 m sub trotuar (-2.5 cm pe Z) ca sa inchida complet colturile curbe
+        # ale intersectiilor si sa nu mai iasa triunghiuri verzi de iarba intre trotuar si cvartal
+        use_poly, use_z = poly, z
+        if not inner and abs(z - ZS) < 0.05:
+            ext = offset_poly(poly, 1.2)
+            if len(ext) >= 3 and abs(G.area(ext)) > abs(G.area(poly)):
+                use_poly, use_z = ext, z - 0.025
         def draw(m):
             if inner:
                 # strazile din cvartal (fundaturi, alei) decupate exact: placa nu mai sta peste trotuarul lor
                 cart["park_draw"](cart["plate_layout"](poly, holes, inner), role, z)(m)
             else:
-                tri(m, poly, z, role, holes)
-                skirt(m, poly, -0.4, z, role)
+                tri(m, use_poly, use_z, role, holes)
+                skirt(m, use_poly, -0.4, use_z, role)
         obj = add("Cvartale", obj_name, draw, "curte")
         if obj is not None:
             cart["drape"](obj, ground, max_edge=2.0 if cut else 4.0)
@@ -1396,7 +1759,10 @@ def main():
     total_area = sum(max(b["arie"], 1.0) for b in A["blocks"]) or 1.0
     done_area = 0.0
     # grupul fiecarui obiect ("Parc 2", "Cladiri LC 5"): map editorul din joc le arata asa (editor/entities.json)
-    grup_names = {"lc_caramida": "Cladiri LC", "centru": "Centru", "proiecte": "Proiecte", "suburbie": "Case",
+    grup_names = {"gta_centru": "GTA Downtown", "gta_urban": "GTA Urban", "gta_suburbie": "GTA Suburbie",
+                  "gta_comercial": "GTA Comercial", "gta_industrial": "GTA Industrial",
+                  "mixt_urban": "Mixt urban", "resort": "Resort", "vile_lux": "Vile lux",
+                  "lc_caramida": "Cladiri LC", "centru": "Centru", "proiecte": "Proiecte", "suburbie": "Case",
                   "industrial": "Industrial", "parc": "Parc", "piateta": "Piateta", "parcare": "Parcare",
                   "sport": "Teren de sport", "gazon": "Gazon", "gol": "Curte"}
     grup_count = {}
@@ -1468,22 +1834,100 @@ def main():
                 "detalii": [GRASS_SPOTS_V, GRIME_V, pete_default, grime_default, blend_on],
                 "carari": PP.near(carari_plan, poly)}
 
-    for bi, block in enumerate(A["blocks"]):
-        tag_new()
-        materials.variant = block["id"]     # iarba / pavajul / asfaltul cvartalului: varianta lui
+    # Precalculeaza eticheta de grup pentru fiecare cvartal (identica si in worker-ii paraleli)
+    block_labels = {}
+    for block in A["blocks"]:
         zona = block["zona"] if block["valid"] else "gol"
         grup_count[zona] = grup_count.get(zona, 0) + 1
-        tag["label"], tag["before"] = f"{grup_names.get(zona, zona)} {grup_count[zona]}", set(bpy.data.objects.keys())
-        progress(0.1 + 0.65 * done_area / total_area, f"cvartal {bi + 1} din {len(A['blocks'])}")
-        done_area += max(block["arie"], 1.0)        # cladirile cer timp cam cat aria cvartalului
+        block_labels[block["id"]] = f"{grup_names.get(zona, zona)} {grup_count[zona]}"
+
+    if a.only_blocks:
+        wanted_ids = set(json.loads(Path(a.only_blocks).read_text(encoding="utf-8")))
+        for block in A["blocks"]:
+            if block["id"] not in wanted_ids:
+                continue
+            tag_new()
+            materials.variant = block["id"]
+            tag["label"], tag["before"] = block_labels[block["id"]], set(bpy.data.objects.keys())
+            poly = [tuple(p) for p in block["poligon"]]
+            if len(poly) < 3 or block["zona"] == "apa":
+                continue
+            Z = LY.zone_for(block)
+            brng = random.Random(seed * 1000 + block["id"])
+            unit_b(f"block:{block['id']}", block_inputs(block, poly),
+                   lambda block=block, poly=poly, Z=Z, brng=brng: do_block(block, poly, Z, brng))
+        tag_new()
+        tag["label"] = None
+        materials.variant = None
+        _save_worker_shard({
+            "foot": [[list(p) for p in R] for R in foot],
+            "foot_info": foot_info,
+            "count": count[0],
+        })
+        return
+
+    # Verifica ce cvartale trebuie refacute vs pastrate din cache
+    todo_blocks = []
+    for bi, block in enumerate(A["blocks"]):
         poly = [tuple(p) for p in block["poligon"]]
         if len(poly) < 3 or block["zona"] == "apa":
             continue
-        Z = LY.zone_for(block)      # stilul zonei + "Magazine la parter" ales pe cvartal / zona
-        brng = random.Random(seed * 1000 + block["id"])
-        if not unit_b(f"block:{block['id']}", block_inputs(block, poly),
-                      lambda block=block, poly=poly, Z=Z, brng=brng: do_block(block, poly, Z, brng)):
+        key = f"block:{block['id']}"
+        parts = block_inputs(block, poly)
+        h = digest(parts)
+        old = old_units.get(key)
+        names = by_unit.get(key, [])
+        if inc and old and old.get("hash") == h and all(n in bpy.data.objects for n in names):
+            by_unit.pop(key, None)
+            units[key] = old
+            stats["pastrate"] += 1
+            meta = old.get("meta")
+            if meta:
+                foot.extend([[tuple(p) for p in R] for R in meta["foot"]])
+                foot_info.extend(meta["info"])
+                count[0] += meta["n"]
             print(f"ORAS cvartal {block['id']} ({block['zona']}): neschimbat")
+        else:
+            todo_blocks.append((bi, block, poly, parts))
+
+    # Cvartalele raman inline (impart biblioteca de props GTA in RAM fara overhead de .blend append);
+    # strazile + indexarea spatiala street() + exportul Sollumz/conversia ruleaza pe 6 core-uri.
+    blocks_done_parallel = False
+    if False and can_parallel and len(todo_blocks) >= 6:
+        for _bi, block, _poly, _parts in todo_blocks:
+            drop(by_unit.pop(f"block:{block['id']}", []))
+        # Echilibrare dupa arie (cele mai mari cvartale pe procese diferite)
+        ordered = sorted(todo_blocks, key=lambda it: -max(it[1]["arie"], 1.0))
+        loads = [0.0] * n_workers
+        b_shards = [[] for _ in range(n_workers)]
+        for _bi, block, _poly, _parts in ordered:
+            slot = min(range(n_workers), key=lambda i: loads[i])
+            b_shards[slot].append(block["id"])
+            loads[slot] += max(block["arie"], 1.0)
+        b_shards = [s for s in b_shards if s]
+        ok_b, b_outs, b_tmp = _run_parallel_shards("--only-blocks", b_shards, f"cvartale ({len(todo_blocks)} buc)")
+        if ok_b:
+            for bp, mp in b_outs:
+                mdata = _append_shard(bp, mp)
+                units.update(mdata.get("units") or {})
+                stats["refacute"] += int((mdata.get("stats") or {}).get("refacute", 0))
+                foot.extend([[tuple(p) for p in R] for R in (mdata.get("foot") or [])])
+                foot_info.extend(mdata.get("foot_info") or [])
+                count[0] += int(mdata.get("count") or 0)
+            blocks_done_parallel = True
+        shutil.rmtree(b_tmp, ignore_errors=True)
+
+    if not blocks_done_parallel:
+        for bi, block, poly, _parts in todo_blocks:
+            tag_new()
+            materials.variant = block["id"]     # iarba / pavajul / asfaltul cvartalului: varianta lui
+            tag["label"], tag["before"] = block_labels[block["id"]], set(bpy.data.objects.keys())
+            progress(0.1 + 0.65 * done_area / total_area, f"cvartal {bi + 1} din {len(A['blocks'])}")
+            done_area += max(block["arie"], 1.0)        # cladirile cer timp cam cat aria cvartalului
+            Z = LY.zone_for(block)      # stilul zonei + "Magazine la parter" ales pe cvartal / zona
+            brng = random.Random(seed * 1000 + block["id"])
+            unit_b(f"block:{block['id']}", _parts,
+                   lambda block=block, poly=poly, Z=Z, brng=brng: do_block(block, poly, Z, brng))
 
     tag_new()
     tag["label"] = None
@@ -1498,6 +1942,88 @@ def main():
         front = G.sub(cb["c"], G.mul(cb["n"], cb["d"] / 2))
         inputs = [k, cb["R"], [round(ground(*pt), 2) for pt in list(cb["R"]) + [cb["c"]]], round(street(*front)[0], 2),
                   GRIME_V, grime_default]
+        if k.get("tip") == "custom_mesh":
+            def place_custom_mesh(k=k, cb=cb):
+                rel = str(k.get("file") or "").strip().replace("\\", "/")
+                src = (TOOLS.parent / "custom_buildings" / rel).resolve()
+                croot = (TOOLS.parent / "custom_buildings").resolve()
+                if not rel or croot not in src.parents or not src.is_file():
+                    print(f"ORAS avertisment: modelul custom nu exista: {src}")
+                    return
+                ext = src.suffix.lower()
+                before = set(bpy.data.objects.keys())
+                if ext == ".blend":
+                    with bpy.data.libraries.load(str(src), link=False) as (data_from, data_to):
+                        data_to.objects = list(data_from.objects)
+                    imported = [o for o in data_to.objects if o is not None and o.type == "MESH"]
+                    for o in imported:
+                        colls["Cladiri"].objects.link(o)
+                else:
+                    if ext in (".glb", ".gltf"):
+                        bpy.ops.import_scene.gltf(filepath=str(src))
+                    elif ext == ".fbx":
+                        bpy.ops.import_scene.fbx(filepath=str(src))
+                    elif ext == ".obj":
+                        bpy.ops.wm.obj_import(filepath=str(src))
+                    else:
+                        print(f"ORAS avertisment: format nesuportat pentru {src.name}")
+                        return
+                    imported = [bpy.data.objects[n] for n in (set(bpy.data.objects.keys()) - before)
+                                if bpy.data.objects[n].type == "MESH"]
+                    for o in imported:
+                        for c in list(o.users_collection):
+                            c.objects.unlink(o)
+                        colls["Cladiri"].objects.link(o)
+                if not imported:
+                    print(f"ORAS avertisment: niciun mesh in {src.name}")
+                    return
+                # Uneste toate mesh-urile importate intr-un singur obiect curat, centrat XY si cu baza la Z=0
+                bpy.ops.object.select_all(action="DESELECT")
+                for o in imported:
+                    o.select_set(True)
+                bpy.context.view_layer.objects.active = imported[0]
+                if len(imported) > 1:
+                    bpy.ops.object.join()
+                obj = bpy.context.view_layer.objects.active
+                bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+                sc = float(k.get("scale", 1.0) or 1.0)
+                if abs(sc - 1.0) > 1e-4:
+                    obj.scale = (sc, sc, sc)
+                    bpy.ops.object.transform_apply(scale=True)
+                me = obj.data
+                xs = [v.co.x for v in me.vertices]
+                ys = [v.co.y for v in me.vertices]
+                zs_v = [v.co.z for v in me.vertices]
+                if xs:
+                    cx, cy, z0 = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, min(zs_v)
+                    for v in me.vertices:
+                        v.co.x -= cx
+                        v.co.y -= cy
+                        v.co.z -= z0
+                    me.update()
+                    bw, bd = max(xs) - min(xs), max(ys) - min(ys)
+                else:
+                    bw, bd = cb["w"], cb["d"]
+                safe_name = re.sub(r"[^a-z0-9_]", "_", src.stem.lower()).strip("_") or "custom"
+                obj.name = f"custom_{safe_name}_{k.get('id') or ci}"
+                obj["harta_tip"] = "cladire"
+                rz = G.angle(cb["n"]) - math.pi / 2
+                zf = max(ground(*pt) for pt in list(cb["R"]) + [cb["c"]]) - 0.1
+                low = min(ground(*pt) for pt in cb["R"])
+                obj.location = (cb["c"][0], cb["c"][1], zf + ZS)
+                obj.rotation_euler.z = rz
+                # Fundatie dedesubt ca sa nu pluteasca pe pante
+                fm = gen["Mesh"](materials)
+                fm.box(-bw / 2, -bd / 2, -(zf - low + 0.8), bw / 2, bd / 2, 0.05, "soclu")
+                base = fm.to_object(obj.name + "_fundatie")
+                base["harta_tip"] = "fundatie"
+                colls["Cladiri"].objects.link(base)
+                base.parent = obj
+                count[0] += 1
+                foot.append(cb["R"])
+                foot_info.append({"id": k.get("id")})
+            unit_b(key, inputs, place_custom_mesh)
+            continue
         if k.get("tip") == "gta":
             def place_gta(k=k, cb=cb):
                 model = k.get("m", "")
@@ -1528,7 +2054,8 @@ def main():
              "scara_incendiu": float(q.get("scara_incendiu", 0.0))}
         if q.get("perete"):
             p["perete"] = q["perete"]
-        for opt in ("stil", "balcoane", "retras"):      # stilul turnului, planul balcoanelor, etajul retras
+        for opt in ("stil", "balcoane", "balustrada", "bovindou", "portic", "retras",
+                    "lucarne", "lucarne_nr", "luminatoare", "solar", "antena"):
             if q.get(opt) is not None:
                 p[opt] = q[opt]
         unit_b(key, inputs + [p], lambda cb=cb, p=p: place_building(cb, p))
@@ -1581,10 +2108,13 @@ def main():
         if J["nivel"] == "sol":
             pts = list(J["asfalt"]) + [p for w in J["trotuare"] for p in w["poligon"]]
             reach.append(max((math.hypot(p[0] - J["x"], p[1] - J["y"]) for p in pts), default=10.0))
-    covered = dmin < np.array(reach or [0.0])[near] + 0.3       # sub asfalt / trotuar: nu se vede
-    w = np.clip((dmin - 8.0) / 20.0, 0.0, 1.0)
+    reach_arr = np.array(reach or [0.0])[near]
+    # Marja >= 0.75 * pasul grilei (s=4m -> 3m) ca triunghiurile terenului pe pante sa nu taie asfaltul sau zidul de sprijin
+    covered = dmin < reach_arr + max(0.8, s * 0.75)
+    # Terenul ramane la nivelul strazii pe toata latimea drumului + 3 m buffer, apoi urca lin spre relieful natural
+    w = np.clip((dmin - np.maximum(reach_arr + 3.0, 10.0)) / 24.0, 0.0, 1.0)
     surface = zs + np.clip(zs * (1 - w) + Zg * w - zs, -3.0, 3.0)      # ca ground(): fara dealuri in cvartale
-    city = dmin < 16.0
+    city = dmin < np.maximum(reach_arr + 6.0, 16.0)
     in_blocks = np.zeros(GX.shape, bool)
     for block in A["blocks"]:
         poly = block["poligon"]
@@ -1701,22 +2231,170 @@ def main():
     if tunnels:
         unit("tunnels", (tunnels, zt_sig), lambda: noval(add("Strazi", "tuneluri", tunnel_mesh, "strada")))
 
-    def terrain(m):
-        for j in range(ny - 1):
-            for i in range(nx - 1):
-                if wet[j, i] or wet[j, i + 1] or wet[j + 1, i] or wet[j + 1, i + 1]:
+    # masca biomului pictat in editor (plan["biom"] = {x0, y0, step, nx, ny, c: 0=ocean, 1=iarba, 2=nisip, 3=padure, 4=beton})
+    # Cand e prezenta: exteriorul e OCEAN (zero teren maro in jur!), fiecare celula ia direct materialul biomului ei,
+    # iar malul spre ocean coboara lin sub nivelul marii (zero straturi suprapuse, zero Z-fighting!).
+    biom_data = plan.get("biom")
+    biom_grid = None
+    if biom_data and biom_data.get("c") and biom_data.get("nx") and biom_data.get("ny"):
+        bx0, by0, bs = float(biom_data["x0"]), float(biom_data["y0"]), float(biom_data["step"])
+        bnx, bny = int(biom_data["nx"]), int(biom_data["ny"])
+        B = np.asarray(biom_data["c"], dtype=np.int16).reshape(bny, bnx)
+        fi = np.rint((GX - bx0) / bs).astype(int)
+        fj = np.rint((GY - by0) / bs).astype(int)
+        in_b = (fi >= 0) & (fj >= 0) & (fi < bnx) & (fj < bny)
+        biom_grid = np.where(in_b, B[np.clip(fj, 0, bny - 1), np.clip(fi, 0, bnx - 1)], 0)
+        # celulele ocean (0) devin wet; extindem malul lin 40 m sub apa (10 celule x 4 m) si il coboram domol
+        # pe 56 m pe uscat (14 celule x 4 m) cu curba smoothstep -> plaja & tarm natural, ZERO faleza abrupta!
+        ocean_mask = (biom_grid == 0)
+        land_mask = ~ocean_mask
+        # distanta in celule de la ocean spre interiorul uscatului (0..14)
+        d_in = np.where(ocean_mask, 0, 15).astype(np.float32)
+        for k in range(1, 15):
+            p_ = np.pad(d_in, 1, mode="constant", constant_values=0.0)
+            nb = np.minimum(np.minimum(p_[:-2, 1:-1], p_[2:, 1:-1]), np.minimum(p_[1:-1, :-2], p_[1:-1, 2:]))
+            d_in = np.minimum(d_in, nb + 1.0)
+        # distanta in celule de la uscat spre largul oceanului (0..11)
+        d_out = np.where(land_mask, 0, 12).astype(np.float32)
+        for k in range(1, 11):
+            p_ = np.pad(d_out, 1, mode="constant", constant_values=12.0)
+            nb = np.minimum(np.minimum(p_[:-2, 1:-1], p_[2:, 1:-1]), np.minimum(p_[1:-1, :-2], p_[1:-1, 2:]))
+            d_out = np.minimum(d_out, nb + 1.0)
+        coast_ext = d_out <= 10.0
+        wet |= ~coast_ext
+        # panta lina pe uscat (0..56 m de la mal): smoothstep de la nivelul marii (sea + 0.15) la Zt
+        t_in = np.clip(d_in / 14.0, 0.0, 1.0)
+        t_in = t_in * t_in * (3.0 - 2.0 * t_in)
+        land_slope = (sea + 0.15) * (1.0 - t_in) + Zt * t_in
+        Zt = np.where((~city) & land_mask & (d_in < 14.0), np.minimum(Zt, land_slope), Zt)
+        # fund marin lin sub apa (0..40 m in larg): coboara domol de la sea la sea - 5.5 m
+        t_out = np.clip(d_out / 10.0, 0.0, 1.0)
+        t_out = t_out * t_out * (3.0 - 2.0 * t_out)
+        sea_bed = (sea + 0.10) * (1.0 - t_out) + (sea - 5.5) * t_out
+        Zt = np.where(ocean_mask & coast_ext, sea_bed, Zt)
+        # 4 treceri de netezire 3x3 strict pe banda de coasta (fara sa miste strazile!) -> zero trepte
+        coast_band = (~city) & coast_ext & (d_in < 15.0)
+        for _ in range(4):
+            pad_z = np.pad(Zt, 1, mode="edge")
+            sm = sum(pad_z[1 + dy:1 + dy + ny, 1 + dx:1 + dx + nx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)) / 9.0
+            Zt = np.where(coast_band, sm, Zt)
+
+    # masca plajelor desenate explicit: terenul de sub ele ia direct materialul "nisip" (nu mai iese iarba prin plaja!)
+    beach_polys = [[tuple(p) for p in sf["poligon"]] for sf in A.get("suprafete", []) if sf["tip"] == "plaja" and len(sf.get("poligon", [])) >= 3]
+    beach_boxes = [(min(p[0] for p in bp), min(p[1] for p in bp), max(p[0] for p in bp), max(p[1] for p in bp), bp) for bp in beach_polys]
+    in_beach_grid = np.zeros(GX.shape, bool)
+    for bp in beach_polys:
+        ins = np.zeros(GX.shape, bool)
+        for (ax, ay), (bx, by) in zip(bp, bp[1:] + bp[:1]):
+            ins ^= ((ay > GY) != (by > GY)) & (GX < ax + (GY - ay) * (bx - ax) / (by - ay + 1e-12))
+        in_beach_grid |= ins
+    if biom_grid is not None:
+        in_beach_grid |= (biom_grid == 2)
+
+    def in_drawn_beach(x, y):
+        return any(bx0 <= x <= bx1 and by0 <= y <= by1 and G.inside((x, y), bp) for bx0, by0, bx1, by1, bp in beach_boxes)
+
+    def split_chunks(obj, coll_name, size=220.0):
+        """Imparte un mesh mare (plaja, padure, mal de apa) in bucati spatiale de ~220x220 m ca obiecte separate
+        pentru streaming rapid in GTA V / FiveM si editare usoara in Blender / /mapeditor."""
+        if obj is None or obj.type != "MESH" or not obj.data.polygons:
+            return [obj] if obj else []
+        xs = [v.co.x for v in obj.data.vertices]
+        ys = [v.co.y for v in obj.data.vertices]
+        if (max(xs) - min(xs)) <= size * 1.15 and (max(ys) - min(ys)) <= size * 1.15:
+            return [obj]
+        me = obj.data
+        buckets = {}
+        for poly in me.polygons:
+            cx = sum(me.vertices[vi].co.x for vi in poly.vertices) / len(poly.vertices)
+            cy = sum(me.vertices[vi].co.y for vi in poly.vertices) / len(poly.vertices)
+            key = (int(math.floor(cx / size)), int(math.floor(cy / size)))
+            buckets.setdefault(key, []).append(poly.index)
+        if len(buckets) <= 1:
+            return [obj]
+        src_bm = bmesh.new()
+        src_bm.from_mesh(me)
+        src_bm.faces.ensure_lookup_table()
+        uv_layer = src_bm.loops.layers.uv.active
+        col_layers = list(src_bm.loops.layers.color)
+        base_name = obj.name
+        mats = list(me.materials)
+        props_copy = {k: obj[k] for k in obj.keys()}
+        out = []
+        for idx, (key, fids) in enumerate(sorted(buckets.items())):
+            nbm = bmesh.new()
+            nuv = nbm.loops.layers.uv.new(uv_layer.name) if uv_layer else None
+            ncols = [nbm.loops.layers.color.new(cl.name) for cl in col_layers]
+            vmap = {}
+            for fid in fids:
+                f = src_bm.faces[fid]
+                nvs = []
+                for v in f.verts:
+                    nv = vmap.get(v.index)
+                    if nv is None:
+                        nv = nbm.verts.new(v.co)
+                        vmap[v.index] = nv
+                    nvs.append(nv)
+                try:
+                    nf = nbm.faces.new(nvs)
+                except ValueError:
                     continue
-                if hole[j, i] or hole[j, i + 1] or hole[j + 1, i] or hole[j + 1, i + 1]:
-                    continue
-                xa, xb, ya, yb = x0 + i * s, x0 + (i + 1) * s, y0 + j * s, y0 + (j + 1) * s
-                m.quad(Vector((xa, ya, Zt[j, i])), Vector((xb, ya, Zt[j, i + 1])),
-                       Vector((xb, yb, Zt[j + 1, i + 1])), Vector((xa, yb, Zt[j + 1, i])), "iarba")
+                nf.material_index = f.material_index
+                nf.smooth = f.smooth
+                for ol, nl in zip(f.loops, nf.loops):
+                    if uv_layer and nuv:
+                        nl[nuv].uv = ol[uv_layer].uv.copy()
+                    for ocl, ncl in zip(col_layers, ncols):
+                        nl[ncl] = ol[ocl]
+            if not nbm.faces:
+                nbm.free()
+                continue
+            nme = bpy.data.meshes.new(f"{base_name}_c{idx}")
+            nbm.to_mesh(nme)
+            nbm.free()
+            for mat in mats:
+                nme.materials.append(mat)
+            nobj = bpy.data.objects.new(f"{base_name}_c{idx}", nme)
+            for k, v in props_copy.items():
+                nobj[k] = v
+            colls[coll_name].objects.link(nobj)
+            out.append(nobj)
+        src_bm.free()
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.meshes.remove(me, do_unlink=True)
+        return out
+
+    # Terenul spart automat in dale de 224x224 m (56 celule x 4 m) cu noduri comune pe margini -> zero crapaturi,
+    # streaming rapid in FiveM si editabil pe bucati!
+    TILE_CELLS = 56
+
     def build_terrain():
-        ter = add("Teren", "teren", terrain, "teren")
-        if ter is not None:
-            ter["fivem_lod"] = 1500.0      # terenul se vede de departe in joc (altfel dispare marginea orasului)
-            paint_blend(ter)
-    unit("terrain", (zt_sig, hashlib.sha1(wet.tobytes() + hole.tobytes()).hexdigest(), x0, y0, s, nx, ny, blend_on),
+        tx_count = max(1, (nx - 1 + TILE_CELLS - 1) // TILE_CELLS)
+        ty_count = max(1, (ny - 1 + TILE_CELLS - 1) // TILE_CELLS)
+        for ty in range(ty_count):
+            j0, j1 = ty * TILE_CELLS, min(ny - 1, (ty + 1) * TILE_CELLS)
+            for tx in range(tx_count):
+                i0, i1 = tx * TILE_CELLS, min(nx - 1, (tx + 1) * TILE_CELLS)
+                def tile_mesh(m, i0=i0, i1=i1, j0=j0, j1=j1):
+                    for j in range(j0, j1):
+                        for i in range(i0, i1):
+                            if wet[j, i] or wet[j, i + 1] or wet[j + 1, i] or wet[j + 1, i + 1]:
+                                continue
+                            if hole[j, i] or hole[j, i + 1] or hole[j + 1, i] or hole[j + 1, i + 1]:
+                                continue
+                            xa, xb, ya, yb = x0 + i * s, x0 + (i + 1) * s, y0 + j * s, y0 + (j + 1) * s
+                            is_sand = bool(in_beach_grid[j, i] or in_beach_grid[j, i + 1] or in_beach_grid[j + 1, i] or in_beach_grid[j + 1, i + 1])
+                            is_conc = bool(biom_grid is not None and (biom_grid[j, i] == 4 or biom_grid[j, i + 1] == 4 or biom_grid[j + 1, i] == 4 or biom_grid[j + 1, i + 1] == 4))
+                            role = "nisip" if is_sand else ("asfalt" if is_conc else "iarba")
+                            m.quad(Vector((xa, ya, Zt[j, i])), Vector((xb, ya, Zt[j, i + 1])),
+                                   Vector((xb, yb, Zt[j + 1, i + 1])), Vector((xa, yb, Zt[j + 1, i])), role)
+                tname = "teren" if (tx_count == 1 and ty_count == 1) else f"teren_{tx}_{ty}"
+                ter = add("Teren", tname, tile_mesh, "teren")
+                if ter is not None:
+                    ter["fivem_lod"] = 1500.0
+                    paint_blend(ter)
+    biom_sig = hashlib.sha1(biom_grid.tobytes()).hexdigest() if biom_grid is not None else ""
+    unit("terrain", (zt_sig, biom_sig, hashlib.sha1(wet.tobytes() + hole.tobytes() + in_beach_grid.tobytes()).hexdigest(), x0, y0, s, nx, ny, blend_on, TILE_CELLS),
          build_terrain)
 
     progress(0.82, "apa")
@@ -1724,8 +2402,15 @@ def main():
                     max(p[1] for p in b["poligon"]), b["poligon"]) for b in A["blocks"] if b["valid"]]
 
     def near_city(x, y):
-        """Pe strada / trotuar sau intr-un cvartal: natura (nisipul, iarba ei, copacii) nu se pune acolo."""
-        if street(x, y)[1] < 14.0:
+        """Pe carosabil sau intr-un cvartal: natura (nisipul, iarba) nu se pune pe asfalt, dar intra curat pana sub bordura trotuarului."""
+        if street(x, y)[1] < 5.5:
+            return True
+        return any(bx0 <= x <= bx1 and by0 <= y <= by1 and G.inside((x, y), poly)
+                   for bx0, by0, bx1, by1, poly in block_boxes)
+
+    def near_city_veg(x, y):
+        """Copacii / palmierii / tufisurile stau mai departe de strada ca sa nu iasa pe trotuar."""
+        if street(x, y)[1] < 11.5:
             return True
         return any(bx0 <= x <= bx1 and by0 <= y <= by1 and G.inside((x, y), poly)
                    for bx0, by0, bx1, by1, poly in block_boxes)
@@ -1738,9 +2423,10 @@ def main():
         holes = [inner] if len(inner) >= 3 and abs(G.area(inner)) > 1.0 else []
         obj = add("Natura", f"plaja_mal_{k}", lambda m: tri(m, outer, 0.0, "nisip", holes), "curte")
         if obj is not None:
-            # 5 m: fasia merge pe tot malul (la o mare mare, zeci de mii de fete); terenul de sub ea e din 4 in 4 m
-            cart["drape"](obj, lambda x, y: zt(x, y) + 0.06, max_edge=5.0)
-            cut_faces(obj, near_city)
+            # 5 m: fasia merge pe tot malul; taiem unde exista deja o plaja desenata explicit (fara dublura / Z-fighting!)
+            cart["drape"](obj, lambda x, y: zt(x, y) + 0.05, max_edge=5.0)
+            cut_faces(obj, lambda x, y: near_city(x, y) or in_drawn_beach(x, y))
+            split_chunks(obj, "Natura", size=220.0)
         return obj
 
     # apa: bazin (fund + chei de beton) si o promenada de beton pe mal, peste golul lasat de grila terenului. Nivelul
@@ -1756,7 +2442,7 @@ def main():
             lakes.append({"poligon": [list(p) for p in wpoly], "z": round(lvl, 2)})
             unit(f"lake:{k}", (wpoly, lvl), lambda k=k, wpoly=wpoly, lvl=lvl: noval(add(
                 "Apa", f"lac_previzualizare_{k}", lambda m: tri(m, wpoly, lvl, "apa"), "previzualizare")))
-        if water_mal[k] != "chei":
+        if water_mal[k] != "chei" or not lake or abs(G.area(wpoly)) > 60000.0:
             if water_mal[k] == "plaja":
                 unit(f"water:{k}", (wpoly, lvl, zt_sig, street_sig, "plaja"),
                      lambda k=k, wpoly=wpoly: noval(beach(k, wpoly)))
@@ -1773,12 +2459,9 @@ def main():
                     m.quad(Vector((a_[0], a_[1], bed - 0.5)), Vector((a_[0], a_[1], ta)),
                            Vector((b_[0], b_[1], tb)), Vector((b_[0], b_[1], bed - 0.5)), "bordura")
         def build_water(k=k, wpoly=wpoly, basin=basin, lvl=lvl):
-            add("Apa", f"bazin_{k}", basin, "strada")
-            outer = offset_poly(wpoly, 1.5 * s)
-            if len(outer) >= 3 and G.area(outer) > G.area(wpoly):
-                quay = add("Apa", f"chei_{k}", lambda m, o=outer, h=wpoly: tri(m, o, 0.0, "trotuar", [h]), "strada")
-                if quay is not None:
-                    cart["drape"](quay, lambda x, y: max(zt(x, y) + 0.15, lvl + 0.4), max_edge=3.0)
+            # doar bazinul subacvatic (fara obiectele chei_* de beton plutitoare de pe margini)
+            bobj = add("Apa", f"bazin_{k}", basin, "strada")
+            split_chunks(bobj, "Apa", size=220.0)
         unit(f"water:{k}", (wpoly, lvl, zt_sig), build_water)
     bpy.context.scene["fivem_apa"] = json.dumps(lakes)
 
@@ -1789,10 +2472,14 @@ def main():
         tip = sf["tip"]
         obj = add("Natura", f"{tip}_{sid}", lambda m: tri(m, poly, 0.0, nature_role[tip]), "curte")
         if obj is not None:
-            # 8 m, nu 4: o plaja de 1 km cu fete de 4 m trecea de 16 MiB in joc (FiveM o incarca greu sau deloc)
-            cart["drape"](obj, lambda x, y: zt(x, y) + 0.08, max_edge=8.0)
-            cut_faces(obj, lambda x, y: near_city(x, y) or in_water(x, y))
+            # 6 m pe plaja / 8 m pe padure-camp; plaja intra curat sub apa si sub bordura trotuarului (+0.04 m < +0.16 m trotuar)
+            cart["drape"](obj, lambda x, y: zt(x, y) + (0.04 if tip == "plaja" else 0.08), max_edge=6.0 if tip == "plaja" else 8.0)
+            if tip == "plaja":
+                cut_faces(obj, near_city)
+            else:
+                cut_faces(obj, lambda x, y: near_city(x, y) or in_water(x, y))
             paint_blend(obj)
+            split_chunks(obj, "Natura", size=220.0)
         rng = random.Random(f"natura:{sid}")
         veg = colls["Vegetatie si mobilier"]
         xs, ys = [p[0] for p in poly], [p[1] for p in poly]
@@ -1803,7 +2490,7 @@ def main():
             for _ in range(int(area_m2 / per_m2 + rng.random()) if names else 0):
                 for _try in range(8):
                     p = (rng.uniform(min(xs), max(xs)), rng.uniform(min(ys), max(ys)))
-                    if G.inside(p, poly) and not near_city(*p) and not in_water(*p):
+                    if G.inside(p, poly) and not near_city_veg(*p) and not in_water(*p):
                         props["place"](veg, rng.choice(names), p[0], p[1], zt(*p), rng.uniform(0.0, math.tau))
                         break
         if tip == "padure":

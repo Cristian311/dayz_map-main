@@ -1,0 +1,2 @@
+Object ▸ Convert ▸ Mesh
+Area ▸ Close Area

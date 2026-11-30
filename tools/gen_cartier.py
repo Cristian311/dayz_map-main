@@ -41,8 +41,12 @@ PARK_TREES = [("prop_tree_maple_02", 5.0), ("prop_tree_maple_03", 3.0), ("prop_t
               ("prop_tree_birch_03", 2.5), ("prop_tree_birch_03b", 3.0), ("prop_tree_cedar_s_01", 2.6)]
 PARK_TREE_WEIGHTS = [3, 4, 3, 3, 3, 1]
 PARK_BUSHES = ["prop_bush_lrg_01", "prop_bush_lrg_02", "prop_bush_med_01", "prop_bush_med_03"]
+PARK_NEAT_BUSHES = ["prop_bush_neat_01", "prop_bush_neat_02"]
+PARK_FERNS = ["prop_plant_fern_02a", "prop_plant_fern_02b"]
+PARK_LAMPS = ["prop_streetlight_02", "prop_streetlight_01"]
 PARK_BENCHES = ["prop_bench_01a", "prop_bench_01b", "prop_bench_01c"]
-PARK_BINS = ["prop_bin_05a"]
+PARK_BINS = ["prop_bin_01a", "prop_bin_05a"]
+PARK_PICNIC = ["prop_picnictable_01", "prop_table_03"]
 PARK_FOUNTAIN = "prop_fountain2"
 
 
@@ -86,6 +90,8 @@ def park_layout(x0, y0, x1, y1, rng, poly=None, auto=True, extra=()):
         mask[~inside] = 2
         mask[inside & (near_edge < 1.5 ** 2)] = 1
     paths, (cx, cy), plaza = PP.park_paths(x0, y0, x1, y1, rng, poly, auto, extra)
+    # Varietate intre parcuri: 60% piateta cu fantana, 40% foisor/pavilion octogonal de parc (daca are piateta mare)
+    poi = "pavilion" if (plaza >= 4.4 and rng.random() < 0.40) else "fountain"
     for pts, width in paths:
         hw = width / 2
         for (ax, ay), (bx, by) in zip(pts, pts[1:]):
@@ -102,7 +108,7 @@ def park_layout(x0, y0, x1, y1, rng, poly=None, auto=True, extra=()):
     if plaza > 0:
         mask[((X - cx) ** 2 + (Y - cy) ** 2 < plaza * plaza) & (mask != 2)] = 1
     return {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "mask": mask, "paths": paths, "center": (cx, cy),
-            "plaza": plaza, "poly": poly, "loop": auto}
+            "plaza": plaza, "poly": poly, "loop": auto, "poi": poi}
 
 
 PARK_MESH = 1.0     # latura grilei de triunghiuri a parcului (aleile au 2.2-2.4 m)
@@ -275,7 +281,7 @@ def _park_draw(L, role, z):
         gx, gy = np.linspace(x0, x1, nx + 1), np.linspace(y0, y1, ny + 1)
         X, Y = np.meshgrid(gx, gy)
         fin, pav = park_fields(L, X, Y)
-        cut_in, cut_pav, memo = {}, {}, {}
+        cut_in, cut_pav, cut_kerb, memo = {}, {}, {}, {}
 
         def field(pts):
             miss = [p for p in pts if p not in memo]
@@ -302,10 +308,105 @@ def _park_draw(L, role, z):
                     if role:
                         m.face([Vector((px, py, z)) for px, py in part], role)
                         continue
-                    for keep, kind in ((True, "iarba"), (False, "trotuar")):
-                        piece = _clip(part, fv, keep, cut_pav, 1)
-                        if len(piece) >= 3:
-                            m.face([Vector((px, py, z)) for px, py in piece], kind)
+                    # Pavaj (pav <= 0), bordura de piatra de 28 cm (0 < pav <= 0.28), iarba (pav > 0.28)
+                    pav_piece = _clip(part, fv, False, cut_pav, 1)
+                    if len(pav_piece) >= 3:
+                        m.face([Vector((px, py, z)) for px, py in pav_piece], "trotuar")
+                    out_piece = _clip(part, fv, True, cut_pav, 1)
+                    if len(out_piece) >= 3:
+                        fk = [v[1] - 0.28 for v in field(out_piece)]
+                        kerb_piece = _clip(out_piece, fk, False, cut_kerb, 2)
+                        if len(kerb_piece) >= 3:
+                            m.face([Vector((px, py, z)) for px, py in kerb_piece], "bordura")
+                        grass_piece = _clip(out_piece, fk, True, cut_kerb, 2)
+                        if len(grass_piece) >= 3:
+                            m.face([Vector((px, py, z)) for px, py in grass_piece], "iarba")
+
+        # Gard scund perimetral de parc (stil Middle Park / Central Park) intrerupt curat la intrarile aleilor
+        if role is None and "mask" in L:
+            def wall_seg(ax, ay, bx, by, h_wall=0.58, half_t=0.17):
+                dx, dy = bx - ax, by - ay
+                Lseg = math.hypot(dx, dy)
+                if Lseg < 0.25:
+                    return
+                ux, uy = dx / Lseg, dy / Lseg
+                nx_, ny_ = -uy, ux
+                # Corpul zidului + coronament lat de piatra ('bordura')
+                for t_off, z0, z1, mat_role in ((half_t, z - 0.25, z + h_wall - 0.10, "soclu"),
+                                                (half_t + 0.05, z + h_wall - 0.10, z + h_wall, "bordura")):
+                    p0 = (ax + nx_ * t_off, ay + ny_ * t_off)
+                    p1 = (bx + nx_ * t_off, by + ny_ * t_off)
+                    p2 = (bx - nx_ * t_off, by - ny_ * t_off)
+                    p3 = (ax - nx_ * t_off, ay - ny_ * t_off)
+                    m.face([Vector((p[0], p[1], z1)) for p in (p0, p1, p2, p3)], mat_role)
+                    for u, v in ((p0, p1), (p1, p2), (p2, p3), (p3, p0)):
+                        m.quad(Vector((u[0], u[1], z0)), Vector((v[0], v[1], z0)),
+                               Vector((v[0], v[1], z1)), Vector((u[0], u[1], z1)), mat_role)
+
+            def wall_pier(px, py):
+                m.box(px - 0.28, py - 0.28, z - 0.25, px + 0.28, py + 0.28, z + 0.84, "soclu")
+                m.box(px - 0.34, py - 0.34, z + 0.84, px + 0.34, py + 0.34, z + 0.96, "bordura")
+
+            if L.get("poly"):
+                cx_p = sum(p[0] for p in L["poly"]) / len(L["poly"])
+                cy_p = sum(p[1] for p in L["poly"]) / len(L["poly"])
+                ring = []
+                for px, py in L["poly"]:
+                    dl = math.hypot(px - cx_p, py - cy_p) or 1.0
+                    ring.append((px + (cx_p - px) * (1.75 / dl), py + (cy_p - py) * (1.75 / dl)))
+            else:
+                ring = [(x0 + 1.65, y0 + 1.65), (x1 - 1.65, y0 + 1.65), (x1 - 1.65, y1 - 1.65), (x0 + 1.65, y1 - 1.65)]
+
+            for a, b in zip(ring, ring[1:] + ring[:1]):
+                elen = math.hypot(b[0] - a[0], b[1] - a[1])
+                steps_w = max(1, int(elen / 2.6))
+                prev_on = False
+                for k in range(steps_w):
+                    t0, t1 = k / steps_w, (k + 1) / steps_w
+                    ax, ay = a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0
+                    bx, by = a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1
+                    mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
+                    # Zidul apare doar pe marginile cu iarba; se deschide automat unde intra o alee
+                    is_open = not _grass(L, mx, my, 0.55)
+                    if not is_open:
+                        if not prev_on:
+                            wall_pier(ax, ay)
+                        wall_seg(ax, ay, bx, by)
+                        prev_on = True
+                    else:
+                        if prev_on:
+                            wall_pier(ax, ay)
+                        prev_on = False
+                if prev_on:
+                    wall_pier(b[0], b[1])
+
+            # Foisor octogonal de parc (cand parcul are POI = 'pavilion' in piateta centrala)
+            if L.get("poi") == "pavilion" and L.get("plaza", 0) >= 4.2:
+                pcx, pcy = L["center"]
+                R_base, R_roof = 2.65, 3.15
+                sides = 8
+                pts_b = [(pcx + R_base * math.cos(2 * math.pi * i / sides),
+                          pcy + R_base * math.sin(2 * math.pi * i / sides)) for i in range(sides)]
+                pts_r = [(pcx + R_roof * math.cos(2 * math.pi * i / sides),
+                          pcy + R_roof * math.sin(2 * math.pi * i / sides)) for i in range(sides)]
+                # Treapta + platforma octogonala de piatra
+                m.face([Vector((p[0], p[1], z + 0.24)) for p in pts_b], "trotuar")
+                for u, v in zip(pts_b, pts_b[1:] + pts_b[:1]):
+                    m.quad(Vector((u[0], u[1], z - 0.15)), Vector((v[0], v[1], z - 0.15)),
+                           Vector((v[0], v[1], z + 0.24)), Vector((u[0], u[1], z + 0.24)), "bordura")
+                # 8 stalpi perimetrali + balustrada scunda (cu 2 intrari deschise)
+                for i, (px, py) in enumerate(pts_b):
+                    m.box(px - 0.11, py - 0.11, z + 0.24, px + 0.11, py + 0.11, z + 3.15, "soclu")
+                    if i not in (0, 4):
+                        nx_p, ny_p = pts_b[(i + 1) % sides]
+                        wall_seg(px, py, nx_p, ny_p, h_wall=1.02, half_t=0.07)
+                # Acoperis piramidal octogonal cu streasina
+                apex = Vector((pcx, pcy, z + 4.55))
+                for u, v in zip(pts_r, pts_r[1:] + pts_r[:1]):
+                    m.face([Vector((u[0], u[1], z + 3.12)), Vector((v[0], v[1], z + 3.12)), apex], "acoperis_ardezie")
+                    m.quad(Vector((u[0], u[1], z + 3.00)), Vector((v[0], v[1], z + 3.00)),
+                           Vector((v[0], v[1], z + 3.12)), Vector((u[0], u[1], z + 3.12)), "bordura")
+
         if L.get("poly"):
             poly = L["poly"]
             for a, b in zip(poly, poly[1:] + poly[:1]):
@@ -342,14 +443,18 @@ def _walk(pts, rng, first, gap):
 
 
 def park_props(coll, L, rng, ground):
-    """Banci pe marginea aleilor (cu fata spre alee) si in jurul piatetei, cosuri, fantana, copaci in grupuri
-    rare si cativa singuri, tufe langa alei. ground(x, y) = inaltimea solului."""
-    avail = set(props["load"]([n for n, _r in PARK_TREES] + PARK_BUSHES + PARK_BENCHES + PARK_BINS
-                              + [PARK_FOUNTAIN]))
+    """Mobilier & vegetatie stratificata de parc: fantana (sau foisor in mesh), felinare de parc, banci + cosuri,
+    tufisuri tunse la piateta, copaci cu ferigi/tufe joase la baza, mese picnic pe peluze."""
+    avail = set(props["load"]([n for n, _r in PARK_TREES] + PARK_BUSHES + PARK_NEAT_BUSHES + PARK_FERNS
+                              + PARK_LAMPS + PARK_BENCHES + PARK_BINS + PARK_PICNIC + [PARK_FOUNTAIN]))
     trees = [(t, w) for t, w in zip(PARK_TREES, PARK_TREE_WEIGHTS) if t[0] in avail]
     bushes = [b for b in PARK_BUSHES if b in avail]
+    neat_bushes = [b for b in PARK_NEAT_BUSHES if b in avail]
+    ferns = [f for f in PARK_FERNS if f in avail]
+    lamps = [lm for lm in PARK_LAMPS if lm in avail]
     benches = [b for b in PARK_BENCHES if b in avail]
     bins = [b for b in PARK_BINS if b in avail]
+    picnic = [p for p in PARK_PICNIC if p in avail]
     placed = []
 
     def free(x, y, r):
@@ -359,41 +464,89 @@ def park_props(coll, L, rng, ground):
         props["place"](coll, name, x, y, ground(x, y), rot)
         placed.append((x, y, r))
 
+    def put_understory(tx, ty):
+        """Stratificare vegetatie la baza copacului (ferigi / tufe joase) ca sa ascunda taitura trunchi-iarba."""
+        foliage = ferns or neat_bushes
+        if not foliage:
+            return
+        for _ in range(rng.randint(1, 2)):
+            ang = rng.uniform(0, 2 * math.pi)
+            dist = rng.uniform(0.85, 1.55)
+            fx, fy = tx + math.cos(ang) * dist, ty + math.sin(ang) * dist
+            if _grass(L, fx, fy, 0.75) and free(fx, fy, 0.55):
+                put(rng.choice(foliage), fx, fy, rng.uniform(0, 2 * math.pi), 0.55)
+
     def pick():
         return rng.choices([t for t, _w in trees], [w for _t, w in trees])[0]
 
     x0, y0, x1, y1 = L["x0"], L["y0"], L["x1"], L["y1"]
     cx, cy = L["center"]
-    plaza = L["plaza"] > 0      # fara piateta (si fantana) cand parcul are doar cararile tale
-    if PARK_FOUNTAIN in avail and plaza:
-        put(PARK_FOUNTAIN, cx, cy, rng.uniform(0, 2 * math.pi), 1.0)
+    plaza = L["plaza"] > 0      # fara piateta cand parcul are doar cararile tale
+    is_pavilion = L.get("poi") == "pavilion" and L["plaza"] >= 4.2
+    if PARK_FOUNTAIN in avail and plaza and not is_pavilion:
+        put(PARK_FOUNTAIN, cx, cy, rng.uniform(0, 2 * math.pi), 1.4)
+
+    # Felinare ornamentale de parc: 4 simetrice in jurul piatetei + alternat de-a lungul aleilor
+    lamp = lamps[0] if lamps else None
+    if lamp:
+        if plaza:
+            for k in range(4):
+                a = math.pi / 4 + k * math.pi / 2
+                lx, ly = cx + (L["plaza"] + 1.5) * math.cos(a), cy + (L["plaza"] + 1.5) * math.sin(a)
+                if _grass(L, lx, ly, 0.45) and free(lx, ly, 0.8):
+                    put(lamp, lx, ly, a + math.pi, 0.8)
+        for p_idx, (pts, width) in enumerate(L["paths"]):
+            side_i = 0
+            for x, y, tx, ty in _walk(pts, rng, rng.uniform(5.0, 9.0), (14.0, 19.0)):
+                side = 1 if (side_i + p_idx) % 2 == 0 else -1
+                side_i += 1
+                nx_, ny_ = -ty * side, tx * side
+                lx, ly = x + nx_ * (width / 2 + 0.9), y + ny_ * (width / 2 + 0.9)
+                if _grass(L, lx, ly, 0.45) and free(lx, ly, 1.0):
+                    put(lamp, lx, ly, math.atan2(-ny_, -nx_), 1.0)
+
+    # Tufisuri tunse ornamentale la cele 4 colturi ale piatetei (strict pe iarba)
+    if neat_bushes and plaza:
+        for k in range(4):
+            a = math.pi / 4 + k * math.pi / 2
+            sx, sy = cx + (L["plaza"] + 2.6) * math.cos(a), cy + (L["plaza"] + 2.6) * math.sin(a)
+            if _grass(L, sx, sy, 0.85) and free(sx, sy, 1.0):
+                put(neat_bushes[k % len(neat_bushes)], sx, sy, rng.uniform(0, 2 * math.pi), 1.0)
+
     bench = rng.choice(benches) if benches else None   # acelasi model de banca in tot parcul
     if bench:
         face = props["facing"](bench)
         a0 = rng.uniform(0, 2 * math.pi)
         for k in range(4 if plaza else 0):
             a = a0 + k * math.pi / 2
-            x, y = cx + (L["plaza"] + 0.9) * math.cos(a), cy + (L["plaza"] + 0.9) * math.sin(a)
-            if _grass(L, x, y, 0.3) and free(x, y, 1.2):
+            x, y = cx + (L["plaza"] + 0.95) * math.cos(a), cy + (L["plaza"] + 0.95) * math.sin(a)
+            if _grass(L, x, y, 0.35) and free(x, y, 1.2):
                 put(bench, x, y, a + math.pi - face, 1.2)
         for pts, width in L["paths"]:
-            for x, y, tx, ty in _walk(pts, rng, rng.uniform(4.0, 9.0), (10.0, 16.0)):
+            for x, y, tx, ty in _walk(pts, rng, rng.uniform(4.0, 9.0), (11.0, 17.0)):
                 side = rng.choice((-1, 1))
                 nx_, ny_ = -ty * side, tx * side
-                bx, by = x + nx_ * (width / 2 + 0.8), y + ny_ * (width / 2 + 0.8)
-                if not (_grass(L, bx, by, 0.4) and free(bx, by, 1.5)):
+                bx, by = x + nx_ * (width / 2 + 0.85), y + ny_ * (width / 2 + 0.85)
+                if not (_grass(L, bx, by, 0.45) and free(bx, by, 1.5)):
                     continue
                 put(bench, bx, by, math.atan2(-ny_, -nx_) - face, 1.5)
-                if bins and rng.random() < 0.35:
+                if bins and rng.random() < 0.45:
                     ex, ey = bx + tx * 1.9, by + ty * 1.9
-                    if _grass(L, ex, ey, 0.2) and free(ex, ey, 0.5):
-                        put(rng.choice(bins), ex, ey, rng.uniform(0, 2 * math.pi), 0.5)
+                    if _grass(L, ex, ey, 0.25) and free(ex, ey, 0.55):
+                        put(rng.choice(bins), ex, ey, rng.uniform(0, 2 * math.pi), 0.55)
+
     area = (x1 - x0) * (y1 - y0)
+    # Zona de picnic pe peluze deschise in parcuri medii/mari
+    if picnic and area >= 1400:
+        for _ in range(min(4, max(1, int(area / 1200)))):
+            for _try in range(20):
+                px, py = rng.uniform(x0 + 6.0, x1 - 6.0), rng.uniform(y0 + 6.0, y1 - 6.0)
+                if _grass(L, px, py, 2.8) and free(px, py, 2.6):
+                    put(rng.choice(picnic), px, py, rng.uniform(0, 2 * math.pi), 2.6)
+                    break
+
     if trees:
-        # sir de copaci de acelasi fel de-a lungul aleii de pe contur, de ambele parti (ca in parcurile din NY)
-        # (doar pe aleea de contur a generatorului; cu cararile tale parcul n-o are)
         loop, width = L["paths"][0] if L.get("loop", True) and L["paths"] else ([], 0.0)
-        # aleea de pe contur e langa strada: acolo doar copaci cu coroana mica, ca sa nu acopere strada
         small = [t for t, _w in trees if t[1] <= 3.5]
         avenue = rng.choice(small)[0] if small else pick()[0]
         for x, y, tx, ty in _walk(loop, rng, rng.uniform(3.0, 8.0), (11.0, 15.0)):
@@ -401,8 +554,8 @@ def park_props(coll, L, rng, ground):
                 ax, ay = x - ty * side * (width / 2 + 2.8), y + tx * side * (width / 2 + 2.8)
                 if _grass(L, ax, ay, 1.8) and free(ax, ay, 3.0):
                     put(avenue, ax, ay, rng.uniform(0, 2 * math.pi), 3.0)
-        # grupuri pe peluze, mai ales dintr-o singura specie
-        for _ in range(max(3, int(area / 700))):
+                    put_understory(ax, ay)
+        for _ in range(max(3, int(area / 650))):
             spot = next(((gx, gy) for gx, gy in ((rng.uniform(x0, x1), rng.uniform(y0, y1)) for _ in range(30))
                          if _grass(L, gx, gy, 4.0)), None)
             if spot is None:
@@ -412,18 +565,20 @@ def park_props(coll, L, rng, ground):
                 if rng.random() < 0.25:
                     name, r = pick()
                 x, y = spot[0] + rng.gauss(0, 4.5), spot[1] + rng.gauss(0, 4.5)
-                # coroana (raza r) ramane in parc, nu peste trotuar si strada
                 if _grass(L, x, y, 2.5) and free(x, y, r * 0.6) and x0 + r < x < x1 - r and y0 + r < y < y1 - r:
                     put(name, x, y, rng.uniform(0, 2 * math.pi), r * 0.6)
+                    put_understory(x, y)
         for _ in range(int(area / 450)):
             name, r = pick()
             x, y = rng.uniform(x0 + r, x1 - r), rng.uniform(y0 + r, y1 - r)
             if _grass(L, x, y, 3.0) and free(x, y, r * 0.7):
                 put(name, x, y, rng.uniform(0, 2 * math.pi), r * 0.7)
-    for _ in range(int(2 * ((x1 - x0) + (y1 - y0)) / 8) if bushes else 0):
+                put_understory(x, y)
+    bush_pool = neat_bushes + bushes
+    for _ in range(int(2 * ((x1 - x0) + (y1 - y0)) / 7) if bush_pool else 0):
         x, y = rng.uniform(x0, x1), rng.uniform(y0, y1)
-        if _grass(L, x, y, 1.0) and not _grass(L, x, y, 2.6) and free(x, y, 1.6):
-            put(rng.choice(bushes), x, y, rng.uniform(0, 2 * math.pi), 1.6)
+        if _grass(L, x, y, 1.0) and not _grass(L, x, y, 2.6) and free(x, y, 1.4):
+            put(rng.choice(bush_pool), x, y, rng.uniform(0, 2 * math.pi), 1.4)
 
 
 def lot_ground(x0, y0, x1, y1, kind, rng):

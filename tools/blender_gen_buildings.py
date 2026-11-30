@@ -949,6 +949,191 @@ def veranda(m, f, u0, u1, z_roof, depth, roof_role):
     m.quad(f.p(u0 - 0.2, lo - 0.2, -depth - 0.3), f.p(u1 + 0.2, lo - 0.2, -depth - 0.3), c, d, "ornament")
 
 
+def dormers(m, hw, hd, z, rise, kind, roof_role, wall_role, count=2):
+    """Lucarne 3D reale (mansarda) pe panta din fata (si spate la acoperisuri mari): pereti, fereastra adancita,
+    glaf, mini-acoperis in doua ape cu streasina."""
+    if rise < 1.6 or hw < 3.5 or hd < 3.0:
+        return
+    # Lucarne pe fatada din fata (-Y)
+    dw = 1.65
+    dh = min(1.55, rise * 0.58)
+    z0 = z + rise * 0.18
+    # Adancimea unde intra in panta acoperisului
+    y_front = -hd * 0.72
+    y_back = -hd * 0.08
+    if y_back <= y_front + 0.6:
+        return
+    n = max(1, min(count, int((hw * 1.4) // 3.4)))
+    xs = [0.0] if n == 1 else [(-hw * 0.55) + (hw * 1.1) * i / (n - 1) for i in range(n)]
+    for cx in xs:
+        x0, x1 = cx - dw / 2, cx + dw / 2
+        z1 = z0 + dh
+        z_peak = z1 + 0.58
+        # Corpul lucarnei (pereti laterali si fata)
+        m.box(x0, y_front, z0, x0 + 0.14, y_back, z1, wall_role)
+        m.box(x1 - 0.14, y_front, z0, x1, y_back, z1, wall_role)
+        m.box(x0, y_front, z0, x1, y_front + 0.16, z0 + 0.32, wall_role)
+        m.box(x0, y_front, z1 - 0.22, x1, y_front + 0.16, z1, wall_role)
+        # Geam adancit + rama + glaf
+        m.quad(Vector((x0 + 0.16, y_front + 0.14, z0 + 0.32)), Vector((x1 - 0.16, y_front + 0.14, z0 + 0.32)),
+               Vector((x1 - 0.16, y_front + 0.14, z1 - 0.22)), Vector((x0 + 0.16, y_front + 0.14, z1 - 0.22)), "geam")
+        m.box(x0 + 0.12, y_front - 0.08, z0 + 0.26, x1 - 0.12, y_front + 0.16, z0 + 0.34, "ornament")
+        m.box(cx - 0.03, y_front + 0.08, z0 + 0.32, cx + 0.03, y_front + 0.15, z1 - 0.22, "ornament")
+        # Fronton triunghiular
+        m.face([Vector((x0, y_front, z1)), Vector((x1, y_front, z1)), Vector((cx, y_front, z_peak))], wall_role)
+        # Mini-acoperis in doua ape cu streasina
+        ov = 0.22
+        p_fl = Vector((x0 - ov, y_front - ov, z1 - 0.06))
+        p_fr = Vector((x1 + ov, y_front - ov, z1 - 0.06))
+        p_fp = Vector((cx, y_front - ov, z_peak + 0.05))
+        p_bl = Vector((x0 - ov, y_back + 0.25, z1 - 0.06))
+        p_br = Vector((x1 + ov, y_back + 0.25, z1 - 0.06))
+        p_bp = Vector((cx, y_back + 0.25, z_peak + 0.05))
+        m.quad(p_fl, p_fp, p_bp, p_bl, roof_role)
+        m.quad(p_fp, p_fr, p_br, p_bp, roof_role)
+        m.quad(p_bl, p_bp, p_fp, p_fl, "tavan")
+        m.quad(p_bp, p_br, p_fr, p_fp, "tavan")
+
+
+def bay_window(m, f, u0, u1, levels_slice, wall_role, depth=0.95):
+    """Bovindou (bay window) iesit in afara pe fatada: console sculptate dedesubt, ferestre pe 3 laturi pe fiecare
+    etaj, brauri orizontale si acoperis propriu deasupra."""
+    if not levels_slice or u1 - u0 < 2.2:
+        return
+    z_bot = levels_slice[0][0]
+    z_top = levels_slice[-1][0] + levels_slice[-1][1]
+    # Console dedesubt
+    f.box(m, u0 - 0.06, u1 + 0.06, -depth - 0.06, 0.0, z_bot - 0.18, z_bot, "ornament")
+    for uu in (u0 + 0.2, (u0 + u1) / 2 - 0.12, u1 - 0.44):
+        f.box(m, uu, uu + 0.24, -depth * 0.72, 0.0, z_bot - 0.52, z_bot - 0.18, "ornament")
+    # Etajele bovindoului: plin jos/sus + ferestre pe fata si pe laterale
+    for z0, h in levels_slice:
+        z1 = z0 + h
+        ws, wt = z0 + 0.9, min(z1 - 0.35, z0 + 2.45)
+        # Perete inferior si superior
+        f.box(m, u0, u1, -depth, 0.0, z0, ws, wall_role)
+        f.box(m, u0, u1, -depth, 0.0, wt, z1, wall_role)
+        # Stalpi de colt
+        f.box(m, u0, u0 + 0.28, -depth, -depth + 0.28, ws, wt, wall_role)
+        f.box(m, u1 - 0.28, u1, -depth, -depth + 0.28, ws, wt, wall_role)
+        f.box(m, u0, u0 + 0.22, -0.22, 0.0, ws, wt, wall_role)
+        f.box(m, u1 - 0.22, u1, -0.22, 0.0, ws, wt, wall_role)
+        # Geam frontal (cu montant central) + geamuri laterale
+        f.box(m, u0 + 0.28, u1 - 0.28, -depth + 0.1, -depth + 0.18, ws, wt, "geam")
+        mid_u = (u0 + u1) / 2
+        f.box(m, mid_u - 0.05, mid_u + 0.05, -depth + 0.02, -depth + 0.12, ws, wt, "ornament")
+        f.box(m, u0 + 0.06, u0 + 0.14, -depth + 0.28, -0.22, ws, wt, "geam")
+        f.box(m, u1 - 0.14, u1 - 0.06, -depth + 0.28, -0.22, ws, wt, "geam")
+        # Glaf si brau orizontal
+        f.box(m, u0 - 0.05, u1 + 0.05, -depth - 0.05, 0.0, ws - 0.08, ws, "ornament")
+    # Cornisa si capac inclinat deasupra bovindoului
+    f.box(m, u0 - 0.12, u1 + 0.12, -depth - 0.12, 0.0, z_top, z_top + 0.18, "ornament")
+    a, b = f.p(u0 - 0.12, z_top + 0.42, 0.0), f.p(u1 + 0.12, z_top + 0.42, 0.0)
+    c, d = f.p(u1 + 0.12, z_top + 0.18, -depth - 0.12), f.p(u0 - 0.12, z_top + 0.18, -depth - 0.12)
+    m.quad(d, c, b, a, "metal")
+
+
+def entry_canopy(m, f, u_center, z_top, wall_role, width=4.2, depth=2.2):
+    """Portic / copertina arhitecturala la intrare cu 3 trepte, 2 coloane cu soclu si plafon."""
+    u0 = max(0.3, u_center - width / 2)
+    u1 = min(f.length - 0.3, u_center + width / 2)
+    if u1 - u0 < 2.2:
+        return
+    # 3 trepte spre intrare
+    f.box(m, u0, u1, -depth, 0.0, 0.0, 0.15, "soclu")
+    f.box(m, u0 + 0.18, u1 - 0.18, -depth + 0.35, 0.0, 0.15, 0.30, "soclu")
+    f.box(m, u0 + 0.36, u1 - 0.36, -depth + 0.70, 0.0, 0.30, 0.45, "soclu")
+    # 2 coloane cu baza si capitel
+    for uu in (u0 + 0.32, u1 - 0.32):
+        f.box(m, uu - 0.22, uu + 0.22, -depth + 0.12, -depth + 0.56, 0.15, 0.75, "ornament")
+        c = f.p(uu, 0.0, -depth + 0.34)
+        cylinder(m, c.x, c.y, 0.75, z_top - 0.35, 0.16, "ornament", segments=10)
+        f.box(m, uu - 0.24, uu + 0.24, -depth + 0.10, -depth + 0.58, z_top - 0.35, z_top - 0.18, "ornament")
+    # Copertina groasa cu fascia metalica
+    f.box(m, u0 - 0.18, u1 + 0.18, -depth - 0.22, 0.0, z_top - 0.18, z_top + 0.16, wall_role)
+    f.box(m, u0 - 0.22, u1 + 0.22, -depth - 0.26, 0.0, z_top + 0.16, z_top + 0.26, "ornament")
+    # Balustrade laterale la trepte
+    for uu in (u0 + 0.08, u1 - 0.14):
+        f.box(m, uu, uu + 0.06, -depth + 0.08, -depth + 0.14, 0.15, 1.05, "metal")
+        f.box(m, uu, uu + 0.06, -depth + 0.08, 0.0, 1.02, 1.08, "metal")
+
+
+def industrial_skylights(m, hw, hd, z, rise):
+    """Luminator industrial tip lanternou de coama + cosuri cilindrice de extractie pe acoperisul halelor."""
+    along_y = hd >= hw
+    z_skirt = z + rise * 0.35
+    z_sill = z + rise + 0.12
+    z_top = z + rise + 1.18
+    if along_y:
+        lw = min(3.4, hw * 0.40)
+        n = max(1, min(2, int(hd // 9)))
+        seg_len = (hd * 1.45) / n
+        for i in range(n):
+            cy = -hd * 0.72 + seg_len * (i + 0.5)
+            hl = seg_len * 0.40
+            m.box(-lw / 2, cy - hl, z_skirt, lw / 2, cy + hl, z_sill, "metal")
+            m.box(-lw / 2 + 0.08, cy - hl + 0.12, z_sill, -lw / 2 + 0.16, cy + hl - 0.12, z_top, "sticla")
+            m.box(lw / 2 - 0.16, cy - hl + 0.12, z_sill, lw / 2 - 0.08, cy + hl - 0.12, z_top, "sticla")
+            m.box(-lw / 2, cy - hl, z_sill, lw / 2, cy - hl + 0.14, z_top, "metal")
+            m.box(-lw / 2, cy + hl - 0.14, z_sill, lw / 2, cy + hl, z_top, "metal")
+            # montanti verticali pe sticla
+            for k in range(1, max(2, int(hl * 1.2))):
+                my = (cy - hl) + (2 * hl) * k / max(2, int(hl * 1.2))
+                m.box(-lw / 2, my - 0.06, z_sill, lw / 2, my + 0.06, z_top, "metal")
+            m.box(-lw / 2 - 0.22, cy - hl - 0.18, z_top, lw / 2 + 0.22, cy + hl + 0.18, z_top + 0.18, "tabla")
+        for sx in (-hw * 0.52, hw * 0.52):
+            cylinder(m, sx, hd * 0.52, z + rise * 0.15, z + rise + 1.75, 0.40, "metal", segments=10)
+            cylinder(m, sx, hd * 0.52, z + rise + 1.75, z + rise + 1.98, 0.56, "metal", segments=10)
+    else:
+        ld = min(3.4, hd * 0.40)
+        hl = hw * 0.65
+        m.box(-hl, -ld / 2, z_skirt, hl, ld / 2, z_sill, "metal")
+        m.box(-hl + 0.12, -ld / 2 + 0.08, z_sill, hl - 0.12, -ld / 2 + 0.16, z_top, "sticla")
+        m.box(-hl + 0.12, ld / 2 - 0.16, z_sill, hl - 0.12, ld / 2 - 0.08, z_top, "sticla")
+        m.box(-hl, -ld / 2, z_sill, -hl + 0.14, ld / 2, z_top, "metal")
+        m.box(hl - 0.14, -ld / 2, z_sill, hl, ld / 2, z_top, "metal")
+        m.box(-hl - 0.18, -ld / 2 - 0.22, z_top, hl + 0.18, ld / 2 + 0.22, z_top + 0.18, "tabla")
+        for sy in (-hd * 0.52, hd * 0.52):
+            cylinder(m, hw * 0.52, sy, z + rise * 0.15, z + rise + 1.75, 0.40, "metal", segments=10)
+            cylinder(m, hw * 0.52, sy, z + rise + 1.75, z + rise + 1.98, 0.56, "metal", segments=10)
+
+
+def rooftop_rich_details(rng, m, rw, rd, top, wall_role, solar=False, spire=False):
+    """Detalii bogate pe acoperisuri plate: unitati HVAC cu tubulatura, luminator, panouri solare, catarg/antena."""
+    if rw < 3.5 or rd < 3.5:
+        return
+    # Unitate HVAC mare cu tubulatura orizontala
+    hx = rng.uniform(-rw + 1.8, max(-rw + 2.0, rw - 4.2))
+    hy = rng.uniform(-rd + 1.8, max(-rd + 2.0, rd - 4.2))
+    m.box(hx, hy, top, hx + 2.2, hy + 1.4, top + 1.15, "metal")
+    m.box(hx + 0.15, hy + 0.15, top + 1.15, hx + 1.0, hy + 1.25, top + 1.32, "ornament")
+    m.box(hx + 1.2, hy + 0.15, top + 1.15, hx + 2.05, hy + 1.25, top + 1.32, "ornament")
+    m.box(hx + 2.2, hy + 0.45, top + 0.25, min(rw - 0.8, hx + 4.4), hy + 0.95, top + 0.72, "metal")
+    # Luminator central de sticla pe cadru
+    if rw > 5.0 and rd > 5.0 and rng.random() < 0.65:
+        lx, ly = rng.uniform(-rw * 0.25, rw * 0.25), rng.uniform(-rd * 0.25, rd * 0.25)
+        m.box(lx - 1.3, ly - 0.9, top, lx + 1.3, ly + 0.9, top + 0.42, "metal")
+        m.box(lx - 1.22, ly - 0.82, top + 0.42, lx + 1.22, ly + 0.82, top + 0.52, "sticla")
+    # Panouri solare pe suport metalic (la vile moderne / blocuri moderne)
+    if solar and rw > 4.5 and rd > 4.5:
+        for row in range(2):
+            py = -rd * 0.35 + row * 2.2
+            px0, px1 = -rw * 0.45, rw * 0.45
+            m.box(px0, py, top, px1, py + 0.12, top + 0.55, "metal")
+            a, b = Vector((px0, py + 1.2, top + 0.2)), Vector((px1, py + 1.2, top + 0.2))
+            c, d = Vector((px1, py, top + 0.75)), Vector((px0, py, top + 0.75))
+            m.quad(a, b, c, d, "sticla")
+            m.quad(d, c, b, a, "metal")
+    # Catarg telecom / antena cu brate
+    if spire or rng.random() < 0.55:
+        ax, ay = rng.uniform(-rw * 0.35, rw * 0.35), rng.uniform(-rd * 0.35, rd * 0.35)
+        ah = rng.uniform(5.0, 9.5) if spire else rng.uniform(2.8, 4.8)
+        m.box(ax - 0.35, ay - 0.35, top, ax + 0.35, ay + 0.35, top + 0.45, "soclu")
+        cylinder(m, ax, ay, top + 0.45, top + ah, 0.08 if spire else 0.05, "metal", segments=8)
+        m.box(ax - 0.85, ay - 0.04, top + ah * 0.75, ax + 0.85, ay + 0.04, top + ah * 0.75 + 0.06, "metal")
+        m.box(ax - 0.04, ay - 0.85, top + ah * 0.60, ax + 0.04, ay + 0.85, top + ah * 0.60 + 0.06, "metal")
+
+
 # ------------------------------------------------------------------------------------------ cladiri
 
 TYPES = (("vila", "Vila (Vinewood)", "Tencuiala, pietre de colt, acoperis in patru ape cu tigla"),
@@ -1078,13 +1263,13 @@ def _balconies(rng, p, facades, ops, levels, lipit, top_skip=False):
     plan = p.get("balcoane")
     if tip == "bloc":
         plan = plan or rng.choice(["coloane", "coloane", "banda", "niciunul"])
-        style = rng.choice(["grila", "grila", "plin", "sticla"])
+        style = p.get("balustrada") or rng.choice(["grila", "grila", "plin", "sticla"])
     elif tip == "vila":
         plan = plan or ("centru" if rng.random() < 0.75 else "niciunul")
-        style = rng.choice(["baluster", "baluster", "plin"])
+        style = p.get("balustrada") or rng.choice(["baluster", "baluster", "plin"])
     else:
         plan = plan or ("unul" if rng.random() < 0.4 else "niciunul")
-        style = rng.choice(["grila", "plin"])
+        style = p.get("balustrada") or rng.choice(["grila", "plin"])
     if plan == "niciunul":
         return [], style, False
     depth = rng.uniform(1.1, 1.6)
@@ -1547,16 +1732,33 @@ def build(p):
     ext.shift = Vector((0.0, 0.0, 0.0))
     for f, u0, u1, z, depth, columns in balconies:
         balcony(ext, f, max(u0, 0.3), min(u1, f.length - 0.3), z, depth, rail, wall, columns)
+    # Detalii arhitecturale suplimentare: bovindou (bay window) & portic intrare
+    want_bay = p.get("bovindou")
+    if want_bay is None:
+        want_bay = tip == "bloc" and len(levels) >= 3 and not strip and "fata" not in lipit and rng.random() < 0.4
+    if want_bay and not p["interior"] and "fata" not in lipit and facades[0].length >= 8.0 and len(levels) >= 2:
+        bay_end = len(levels) - (1 if s else 0)
+        bay_lvls = levels[1:bay_end]
+        if bay_lvls:
+            bw_span = min(4.2, facades[0].length * 0.28)
+            bay_u0 = facades[0].length / 2 - bw_span / 2
+            bay_window(ext, facades[0], bay_u0, bay_u0 + bw_span, bay_lvls, wall, depth=0.95)
+    want_portic = p.get("portic")
+    if want_portic is None:
+        want_portic = tip == "bloc" and not p.get("comercial") and "fata" not in lipit and rng.random() < 0.6
+    if want_portic and not p["interior"] and "fata" not in lipit and facades[0].length >= 6.0:
+        entry_canopy(ext, facades[0], facades[0].length / 2, levels[0][1] - 0.15, wall,
+                     width=min(4.8, facades[0].length * 0.35), depth=2.1)
     # soclu cu goluri la usi, brauri, pietre de colt
     gaps = {f.name: [(o[0], o[1]) for o in ops[f.name][0] if o[4] in ("usa", "rulou", "gol", "vitrina_inchisa")]
             for f in facades}
     if tip != "hala":
         ring(ext, hw, hd, 0.0, 0.45, 0.05, "soclu", gaps, lipit)
+    z_body = levels[-1][0] if s else top      # pana aici cladirea e pe tot dreptunghiul
     if tip == "vila":
-        quoins(ext, hw, hd, 0.45, top)
+        quoins(ext, hw, hd, 0.45, z_body)
     if tip == "bloc":
         ring(ext, hw, hd, levels[0][1] - 0.25, levels[0][1] + 0.05, 0.12, "ornament", lipit=lipit)
-    z_body = levels[-1][0] if s else top      # pana aici cladirea e pe tot dreptunghiul
     if tip == "bloc" and rng.random() < 0.45:
         # brau la fiecare etaj
         for z0, _h in levels[2:len(levels) - (1 if s else 0)]:
@@ -1601,18 +1803,22 @@ def build(p):
                 ext.box(x, y, top, x + 1.2, y + 0.9, top + 0.9, "metal")
             if rng.random() < p.get("rezervor", 0.55) and rw > 4 and rd > 5:
                 water_tower(ext, rng.uniform(0.0, rw - 3.0), rng.uniform(-rd + 3.0, 0.0), top)
-        if tip in ("bloc", "magazin") and rw > 3 and rd > 3:
-            # guri de aerisire si o antena
-            for _ in range(rng.randint(0, 2)):
-                x, y = rng.uniform(-rw + 1.5, rw - 1.5), rng.uniform(-rd + 1.5, rd - 1.5)
-                cylinder(ext, x, y, top, top + rng.uniform(0.6, 1.2), 0.25, "metal", segments=8)
-            if rng.random() < 0.5:
-                x, y = rng.uniform(-rw + 1.0, rw - 1.0), rng.uniform(-rd + 1.0, rd - 1.0)
-                ext.box(x - 0.04, y - 0.04, top, x + 0.04, y + 0.04, top + rng.uniform(2.0, 4.0), "metal")
+        if tip in ("bloc", "magazin", "vila") and rw > 3 and rd > 3:
+            # detalii bogate pe acoperis: HVAC cu tubulatura, luminator, panouri solare, catarg
+            rooftop_rich_details(rng, ext, rw, rd, top, wall,
+                                 solar=bool(p.get("solar", tip == "vila")),
+                                 spire=bool(p.get("antena", False)))
     else:
-        rise = min(rw, rd) * (0.12 if tip == "hala" else 0.55 if kind == "patru" else 0.6)
+        rise = min(rw, rd) * (0.14 if tip == "hala" else 0.58 if kind == "patru" else 0.64)
         over = 0.35 if tip == "hala" else rng.uniform(0.45, 0.7)
         roof_pitched(ext, rw, rd, top, rise, over, kind, roof_role, wall)
+        if tip == "hala" and p.get("luminatoare", True):
+            industrial_skylights(ext, rw, rd, top, rise)
+        want_dormers = p.get("lucarne")
+        if want_dormers is None:
+            want_dormers = tip in ("casa", "vila") and rng.random() < 0.55
+        if want_dormers and tip in ("casa", "vila"):
+            dormers(ext, rw, rd, top, rise, kind, roof_role, wall, count=int(p.get("lucarne_nr", 2)))
         if tip in ("vila", "casa") and rng.random() < 0.8:
             cx, cy = rng.uniform(-rw * 0.5, rw * 0.5), rng.uniform(-rd * 0.3, rd * 0.3)
             ext.box(cx - 0.45, cy - 0.45, top - 0.5, cx + 0.45, cy + 0.45, top + rise + 0.9, wall)

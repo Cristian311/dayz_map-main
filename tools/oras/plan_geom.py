@@ -25,10 +25,10 @@ ROAD_TYPES = {"strada": {"r": 8.0, "s": 3.0, "raza": 6.0, "benzi": 1, "marcaj": 
 ZEBRA = 3.0          # adancimea trecerii de pietoni de la capatul fiecarui brat
 # natura: se deseneaza oriunde (si departe de strazi), nu devine cvartal; harta se intinde pana la ea
 NATURAL = ("plaja", "camp", "padure")
-SHORE_LAND = 35.0    # plaja / malul natural: pe cel putin atatia metri terenul coboara lin spre apa,
-SHORE_GRADE = 0.10   # cu panta medie asta (orasul sta implicit la 25 m peste mare: coasta de ~250 m, nu faleza),
+SHORE_LAND = 48.0    # plaja / malul natural: pe cel putin atatia metri terenul coboara lin spre apa,
+SHORE_GRADE = 0.075  # cu panta medie lina (plaja naturala, nu faleza abrupta),
 SHORE_MAX = 320.0    # dar nu mai departe de atat de apa
-SHORE_SLOPE = 0.12   # si sub apa fundul coboara cu panta asta pana la fundul obisnuit (nu zid de chei)
+SHORE_SLOPE = 0.08   # si sub apa fundul coboara domol pana la fundul obisnuit (nu zid de chei)
 MIN_ANGLE = 25.0     # grade intre doua strazi care pleaca din acelasi nod
 MERGE_DIST = 6.0     # m: doua noduri legate de o strada mai scurta de atat devin unul (vezi analyze)
 MIN_ROAD = 2.0       # m de strada care raman intre doua intersectii (colturile se strang daca e nevoie)
@@ -697,6 +697,12 @@ def analyze(plan, _fix=None):
                     if t is not None:
                         C = add(pa, mul(A["d"], t))
                         R = min(ra.raza, rb.raza)
+                        # la unghiuri ascutite, un arc de bordura prea mare impinge asfaltul dincolo de marginea
+                        # exterioara a trotuarului: limitam R cat sa ramana trotuar continuu in varful coltului
+                        min_sw = min(ra.W - ra.h, rb.W - rb.h)
+                        denom = max(1e-6, 1.0 - math.sin(phi / 2))
+                        if min_sw > 0.2:
+                            R = min(R, 0.85 * min_sw / denom)
                         ca, cb = dot(sub(C, P), A["d"]), dot(sub(C, P), B["d"])
                         # strada prea scurta pentru intersectiile de la ambele capete (caps, a doua trecere): coltul
                         # se strange cat sa-i ramana loc; sub 30 cm ramane colt drept, fara arc
@@ -779,25 +785,62 @@ def analyze(plan, _fix=None):
                              + arc_points(P, (ra.W + rb.W) / 2, angle(right(B["d"])), angle(left(A["d"])))[1:-1]
                              + [add(P, mul(left(A["d"]), ra.W)), oi_l])
                 elif info["phi"] < math.radians(170):
-                    # marginea exterioara urmeaza strazile (si pe cele curbe) pana in coltul lor, exact ca poligonul
-                    # cvartalului; dreptele trase de la capatul bratelor nimereau alt colt pe strazile curbe si iarba
-                    # cvartalului intra peste trotuar
+                    # marginea exterioara urmeaza strazile (si pe cele curbe) pana la intersectia lor reala;
+                    # 1) cautam intersectia exacta intre poliliniile curbe run_a si run_b (cea mai indepartata de nod)
                     run_a = offset_run(ra, A["at_a"], bi["trim"], bi["W"], 1)
                     run_b = offset_run(rb, B["at_a"], bj["trim"], bj["W"], -1)
-                    da, db = sub(run_a[1], run_a[0]), sub(run_b[1], run_b[0])
-                    t = line_hit(run_a[0], da, run_b[0], db) if length(da) > 1e-6 and length(db) > 1e-6 else None
-                    if t is not None:
-                        X = add(run_a[0], mul(da, t))
-                        if length(sub(X, P)) < 4 * max(bi["W"], bj["W"]):
+                    hit = None
+                    for ia in range(len(run_a) - 1):
+                        for ib in range(len(run_b) - 1):
+                            h_pt = seg_hit(run_a[ia], run_a[ia + 1], run_b[ib], run_b[ib + 1])
+                            if h_pt is not None and (hit is None or ia + ib > hit[0] + hit[1]):
+                                hit = (ia, ib, h_pt)
+                    if hit is not None:
+                        ia, ib, h_pt = hit
+                        keep_b = run_b[ib + 1:]
+                        keep_a = run_a[ia + 1:]
+                        outer = keep_b[::-1] + [h_pt] + keep_a
+                        if not outer or outer[0] != oj_r:
+                            outer = [oj_r] + outer
+                        if outer[-1] != oi_l:
+                            outer = outer + [oi_l]
+                    else:
+                        # 2) daca nu se taie in interiorul bratelor (unghi foarte ascutit sau strazi de latimi
+                        #    foarte diferite), incercam intersectia tangentelor doar daca pica STRICT inauntrul trim-urilor
+                        da, db = sub(run_a[1], run_a[0]), sub(run_b[1], run_b[0])
+                        t = line_hit(run_a[0], da, run_b[0], db) if length(da) > 1e-6 and length(db) > 1e-6 else None
+                        max_w = max(bi["W"], bj["W"])
+                        used_miter = False
+                        if t is not None:
+                            X = add(run_a[0], mul(da, t))
                             ua, ub = dot(sub(X, P), A["d"]), dot(sub(X, P), B["d"])
-                            keep_a = [p for u, p in zip(run_u(bi["trim"]), run_a) if u > ua + 0.1]
-                            keep_b = [p for u, p in zip(run_u(bj["trim"]), run_b) if u > ub + 0.1]
-                            outer = keep_b[::-1] + [X] + keep_a
-                            if not keep_b or keep_b[-1] != oj_r:
-                                outer = [oj_r] + [p for p in outer if p != oj_r]
-                            if not keep_a or keep_a[-1] != oi_l:
-                                outer = [p for p in outer if p != oi_l] + [oi_l]
-                walks.append({"poligon": [list(p) for p in ccw(curb + outer)], "bordura": [list(p) for p in curb]})
+                            if 0.0 < ua < bi["trim"] - 0.1 and 0.0 < ub < bj["trim"] - 0.1 and length(sub(X, P)) < 8.0 * max_w:
+                                keep_a = [p for u, p in zip(run_u(bi["trim"]), run_a) if u > ua + 0.1]
+                                keep_b = [p for u, p in zip(run_u(bj["trim"]), run_b) if u > ub + 0.1]
+                                outer = keep_b[::-1] + [X] + keep_a
+                                if not outer or outer[0] != oj_r:
+                                    outer = [oj_r] + outer
+                                if outer[-1] != oi_l:
+                                    outer = outer + [oi_l]
+                                used_miter = True
+                        if not used_miter:
+                            # 3) fallback curat: decalaj paralel cu bordura curba (latime constanta de trotuar,
+                            #    fara taieturi drepte in diagonala si fara auto-intersectii)
+                            sw_b, sw_a = max(0.5, bj["W"] - bj["h"]), max(0.5, bi["W"] - bi["h"])
+                            rev = curb[::-1]
+                            m = len(rev)
+                            off_pts = [oj_r]
+                            for idx in range(1, m - 1):
+                                tang = norm(sub(rev[idx + 1], rev[idx - 1]))
+                                # rev merge de la bj_r spre ai_l (cu asfaltul in dreapta, trotuarul in stanga)
+                                nrm = left(tang)
+                                frac = idx / max(1, m - 1)
+                                sw = sw_b * (1.0 - frac) + sw_a * frac
+                                off_pts.append(add(rev[idx], mul(nrm, sw)))
+                            off_pts.append(oi_l)
+                            outer = off_pts
+                walk_poly = untangle(ccw(curb + outer))
+                walks.append({"poligon": [list(p) for p in walk_poly], "bordura": [list(p) for p in curb]})
             levels = {arm["road"].nivel for arm in lst}
             junctions[nid] = {"x": P[0], "y": P[1], "z": float(node.get("z", 0.0)),
                               "asfalt": [list(p) for p in ccw(asphalt)], "trotuare": walks, "brate": brate,
@@ -1076,19 +1119,21 @@ def terrain(plan, analysis, step=4.0, margin=60.0):
     if not pts:
         return {"x0": x0, "y0": y0, "step": step, "z": base}
     # corectiile (inaltimea dorita minus terenul pictat) se intind lin; strazile puse pe teren au corectie 0
-    P = np.array([(x, y, z - h(x, y), w) for x, y, z, w in pts])
-    num = np.zeros_like(X)
-    den = np.zeros_like(X)
-    near = np.full(X.shape, 1e18)
-    for chunk in range(0, len(P), 256):
-        c = P[chunk:chunk + 256]
-        d2 = (X[..., None] - c[:, 0]) ** 2 + (Y[..., None] - c[:, 1]) ** 2 + 25.0
+    # float32 + chunk=32: foloseste ~50 MB in loc de 2.4 GB per proces Blender (critic la 6 procese paralel!)
+    P = np.array([(x, y, z - h(x, y), w) for x, y, z, w in pts], dtype=np.float32)
+    X32, Y32 = X.astype(np.float32), Y.astype(np.float32)
+    num = np.zeros(X.shape, dtype=np.float32)
+    den = np.zeros(X.shape, dtype=np.float32)
+    near = np.full(X.shape, np.float32(1e18), dtype=np.float32)
+    for chunk in range(0, len(P), 32):
+        c = P[chunk:chunk + 32]
+        d2 = (X32[..., None] - c[:, 0]) ** 2 + (Y32[..., None] - c[:, 1]) ** 2 + np.float32(25.0)
         w = c[:, 3] / d2
         num += (w * c[:, 2]).sum(-1)
         den += w.sum(-1)
         near = np.minimum(near, d2.min(-1))
-    Z = base + num / den
-    droad = np.sqrt(np.maximum(near - 25.0, 0.0))     # cat de departe de strazi (malul nu coboara sub oras)
+    Z = base + (num / den).astype(np.float64)
+    droad = np.sqrt(np.maximum(near.astype(np.float64) - 25.0, 0.0))     # cat de departe de strazi (malul nu coboara sub oras)
     for _ in range(3):   # netezire 3x3
         pad = np.pad(Z, 1, mode="edge")
         Z = sum(pad[1 + dy:1 + dy + ny, 1 + dx:1 + dx + nx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)) / 9.0

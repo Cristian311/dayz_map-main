@@ -1,5 +1,44 @@
-/output
-/output
-/output
-*.pyc
-*.pyc
+# Output generat (orase, .blend, chunk-uri, biblioteca GTA, texturi)
+/output/
+*_chunks/
+
+# Fisiere Blender si asset-uri 3D / GTA V mari
+*.blend
+*.blend1
+*.blend2
+*.dds
+*.ytd
+*.ydr
+*.ybn
+*.ymap
+*.ytyp
+*.ydd
+*.yft
+*.glb
+*.gltf
+*.fbx
+*.obj
+*.mtl
+
+# Cladiri custom binare (daca vrei sa nu urci .blend/.png-urile pe GitHub)
+/custom_buildings/
+
+# Config local cu cai din PC-ul tau (ramane doar map.example.json)
+map.json
+
+# Previzualizari / temporare
+oras_preview.png
+oras_preview.json
+*.tmp
+*.bak
+*.log
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

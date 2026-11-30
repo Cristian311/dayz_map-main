@@ -3,27 +3,97 @@ pe web (server.py o arata inainte de generare): Python pur, aceeasi zona + acela
 import json
 import math
 import random
+from pathlib import Path
 
 import plan_geom as G
 
-# stilul fiecarei zone: cladirile variaza doar in latime, etaje (+-1), magazine si alei
+_GTA_POOL_CACHE = None
+_GTA_SKIP = ("plinth", "burnt", "fireescape", "fire_esc", "stair", "shaft", "elev", "lift",
+             "swall", "dcstwal", "airbridge", "sechurhut", "tug", "radaar", "globe", "slod",
+             "proxy", "decal", "wall", "fence", "sechut", "thing", "sidebit", "metcan", "canopy",
+             "awning", "overhang", "billboard", "crane", "bridge", "pier", "tunnel", "gate", "sign",
+             "rail", "pipe", "roof", "shell", "glass", "frame", "scaffold", "truss", "gantry",
+             "catwalk", "walkway", "balc", "porch", "patio", "deck", "vent", "duct", "pillar",
+             "beam", "strut", "trim", "detail", "_det", "_int", "int_", "emissive", "wreck", "ruin")
+
+
+def _load_gta_pool():
+    """Incarca cladirile reale solide din GTA V (dayzgen/data/catalog.json) grupate pe categorii."""
+    global _GTA_POOL_CACHE
+    if _GTA_POOL_CACHE is not None:
+        return _GTA_POOL_CACHE
+    pool = {}
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / "dayzgen" / "data" / "catalog.json",
+        Path(r"C:\Users\40727\Desktop\3d\dayz_map-main\dayzgen\data\catalog.json"),
+    ]
+    cat_file = next((p for p in candidates if p.is_file()), None)
+    if cat_file:
+        try:
+            archs = json.loads(cat_file.read_text(encoding="utf-8")).get("archetypes", [])
+            for a in archs:
+                if "solid" not in (a.get("tags") or []):
+                    continue
+                name = str(a.get("name", ""))
+                low = name.lower()
+                if not name or any(s in low for s in _GTA_SKIP):
+                    continue
+                mn, mx = a.get("min", [0, 0, 0]), a.get("max", [0, 0, 0])
+                w, d, h = round(mx[0] - mn[0], 1), round(mx[1] - mn[1], 1), round(mx[2] - mn[2], 1)
+                if not (7.5 <= w <= 52.0 and 7.5 <= d <= 52.0 and 4.5 <= h <= 160.0):
+                    continue
+                # elimina turnuri-lamela / case de scari / fatade subtiri (raport extrem latime/adancime sau inaltime)
+                smin, smax = min(w, d), max(w, d)
+                if smax / smin > 2.8 or h / smin > 4.2:
+                    continue
+                pool.setdefault(a.get("cat", "midrise"), []).append({"m": name, "w": w, "d": d, "h": h})
+        except (OSError, ValueError):
+            pass
+    _GTA_POOL_CACHE = pool
+    return pool
+
+
+# stilul fiecarei zone: cladirile variaza natural in latime, etaje, spatiere si magazine
 ZONES = {
-    "lc_caramida": {"mod": "rand", "tipuri": ["bloc"], "etaje": (4, 7), "adancime": (14.0, 18.0),
-                    "latime": (8.0, 15.0), "alei": 0.12, "pereti": ["perete_caramida"], "magazine": 0.7,
+    # Zone cu cladiri REALE din GTA V (exportate nativ in .ymap: zero cutii procedurale, texturi & lumini Rockstar!)
+    "gta_centru": {"mod": "gta", "cats": ["tower", "midrise", "shop"], "retragere": 2.5, "spatiu": (2.0, 6.0),
+                   "sol": "trotuar", "copaci": 0.6},
+    "gta_urban": {"mod": "gta", "cats": ["midrise", "lowrise", "shop"], "retragere": 2.5, "spatiu": (2.5, 6.5),
+                  "sol": "trotuar", "copaci": 0.8},
+    "gta_suburbie": {"mod": "gta", "cats": ["house", "lowrise", "garage"], "retragere": 4.5, "spatiu": (4.0, 9.5),
+                     "sol": "iarba", "copaci": 1.6},
+    "gta_comercial": {"mod": "gta", "cats": ["shop", "lowrise", "midrise"], "retragere": 2.0, "spatiu": (2.0, 5.5),
+                      "sol": "trotuar", "copaci": 0.6},
+    "gta_industrial": {"mod": "gta", "cats": ["warehouse", "garage"], "retragere": 4.0, "spatiu": (4.0, 9.5),
+                       "sol": "asfalt", "copaci": 0.2},
+    "mixt_urban": {"mod": "case", "tipuri": ["bloc", "bloc", "magazin", "casa", "vila"], "etaje": (2, 8),
+                   "adancime": (11.0, 17.0), "latime": (11.0, 22.0), "retragere": 4.5, "spatiu": (7.0, 15.0),
+                   "pereti": ["perete_vila", "perete_caramida", "perete_beton"], "magazine": 0.65,
+                   "rezervor": 0.2, "scara": 0.35, "inaltime": (3.1, 3.4), "sol": "iarba", "copaci": 1.8},
+    "resort": {"mod": "case", "tipuri": ["turn", "bloc", "magazin", "vila"], "stiluri": ["hotel", "sticla"],
+               "etaje": (2, 13), "adancime": (13.0, 22.0), "latime": (14.0, 26.0), "retragere": 6.5,
+               "spatiu": (10.0, 20.0), "pereti": ["perete_vila", "perete_beton"], "magazine": 0.85,
+               "rezervor": 0.05, "scara": 0.0, "inaltime": (3.3, 3.6), "sol": "iarba", "copaci": 2.2},
+    "vile_lux": {"mod": "case", "tipuri": ["vila", "vila", "casa"], "etaje": (1, 2), "adancime": (11.0, 15.0),
+                 "latime": (15.0, 22.0), "retragere": 8.0, "spatiu": (12.0, 22.0), "sol": "iarba",
+                 "pereti": ["perete_vila"], "copaci": 2.5},
+    "lc_caramida": {"mod": "rand", "tipuri": ["bloc"], "etaje": (3, 7), "adancime": (13.0, 17.0),
+                    "latime": (9.0, 16.0), "alei": 0.32, "pereti": ["perete_caramida"], "magazine": 0.7,
                     "rezervor": 0.25, "scara": 0.75, "inaltime": (3.0, 3.2), "sol": "trotuar"},
-    # turnurile din centru: hotel de caramida, birouri cu benzi de geam, sticla (blender_gen_buildings.build_tower)
-    "centru": {"mod": "rand", "tipuri": ["turn", "turn", "bloc"], "stiluri": ["hotel", "birouri", "sticla"],
-               "etaje": (10, 20), "adancime": (20.0, 28.0),
-               "latime": (18.0, 30.0), "alei": 0.08, "pereti": ["perete_beton", "perete_vila"], "magazine": 0.9,
-               "rezervor": 0.08, "scara": 0.0, "inaltime": (3.3, 3.5), "sol": "trotuar"},
+    # turnurile din centru: aerisite, cu variatie mare de inaltime si piete/spatii intre ele
+    "centru": {"mod": "case", "tipuri": ["turn", "turn", "bloc", "magazin"], "stiluri": ["hotel", "birouri", "sticla"],
+               "etaje": (6, 24), "adancime": (18.0, 26.0), "latime": (18.0, 28.0), "retragere": 5.5,
+               "spatiu": (9.0, 18.0), "alei": 0.35, "pereti": ["perete_beton", "perete_vila"], "magazine": 0.85,
+               "rezervor": 0.08, "scara": 0.0, "inaltime": (3.3, 3.6), "sol": "trotuar", "copaci": 1.0},
     # blocurile-turn de caramida din Bohan / Bronx ("projects"): izolate, pe gazon, cu copaci intre ele
-    "proiecte": {"mod": "case", "tipuri": ["bloc"], "etaje": (12, 18), "adancime": (15.0, 20.0),
-                 "latime": (26.0, 40.0), "retragere": 9.0, "spatiu": (14.0, 22.0), "sol": "iarba",
-                 "pereti": ["perete_caramida"], "magazine": 0.0, "rezervor": 0.1, "scara": 0.0, "copaci": 1.5},
+    "proiecte": {"mod": "case", "tipuri": ["bloc"], "etaje": (10, 18), "adancime": (15.0, 20.0),
+                 "latime": (24.0, 38.0), "retragere": 9.0, "spatiu": (15.0, 24.0), "sol": "iarba",
+                 "pereti": ["perete_caramida"], "magazine": 0.0, "rezervor": 0.1, "scara": 0.0, "copaci": 1.6},
     "suburbie": {"mod": "case", "tipuri": ["casa", "casa", "vila"], "etaje": (1, 2), "adancime": (9.0, 13.0),
-                 "latime": (10.0, 16.0), "retragere": 6.0, "spatiu": (3.0, 6.0), "sol": "iarba", "copaci": 1.5},
-    "industrial": {"mod": "case", "tipuri": ["hala"], "etaje": (1, 1), "adancime": (25.0, 38.0),
-                   "latime": (20.0, 36.0), "retragere": 8.0, "spatiu": (6.0, 12.0), "sol": "asfalt"},
+                 "latime": (10.0, 16.0), "retragere": 6.5, "spatiu": (7.0, 14.0), "sol": "iarba", "copaci": 1.8},
+    "industrial": {"mod": "case", "tipuri": ["hala"], "etaje": (1, 1), "adancime": (24.0, 36.0),
+                   "latime": (20.0, 34.0), "retragere": 8.0, "spatiu": (10.0, 18.0), "sol": "asfalt"},
     # placa de sub parc e tot iarba: iarba GTA (normal.sps cu HardAlphaBlend) are gauri dupa alfa texturii, iar
     # prin ele se vedea trotuarul de dedesubt ca bucati de alee rupte
     "parc": {"mod": "parc", "sol": "iarba"},
@@ -36,19 +106,48 @@ ZONES = {
 }
 
 
-# "Magazine la parter" ales pe zona / cvartal in editorul web (marcajul de zona al cvartalului): cota blocurilor cu
-# vitrine si firme; lipsa = cota tipului de zona ("magazine" din ZONES)
+# "Magazine la parter" si "Densitate" alese pe zona / cvartal in editorul web
 MAGAZINE = {"niciunul": 0.0, "unele": 0.5, "toate": 1.0}
+DENSITATE = {
+    "rar": (2.1, 1.45, 0.28),       # (factor spatiu, factor retragere, sansa de loc liber / curte)
+    "aerisit": (1.45, 1.2, 0.12),
+    "normal": (1.0, 1.0, 0.0),
+    "dens": (0.55, 0.75, 0.0),
+}
 
 
 def zone_for(block, Z=None):
-    """Stilul zonei cvartalului, cu ce a ales utilizatorul pe marcajul lui (deocamdata: magazinele)."""
+    """Stilul zonei cvartalului, cu setarile alese pe marcaj (densitate, etaje min/max, magazine)."""
     if Z is None:
         Z = ZONES.get(block["zona"], ZONES["gol"]) if block.get("valid", True) else ZONES["gol"]
-    pick = ((block.get("marcaj") or {}).get("magazine") or "")
+    m = block.get("marcaj") or {}
+    out = dict(Z)
+    pick = m.get("magazine") or ""
     if pick in MAGAZINE:
-        Z = dict(Z, magazine=MAGAZINE[pick])
-    return Z
+        out["magazine"] = MAGAZINE[pick]
+    dens = m.get("densitate") or ""
+    if dens in DENSITATE and out.get("mod") in ("rand", "case", "gta"):
+        sp_k, ret_k, skip_p = DENSITATE[dens]
+        out["skip_prob"] = skip_p
+        if out["mod"] == "rand" and dens in ("rar", "aerisit"):
+            # pe rar/aerisit chiar si blocurile in sir lasa spatii si curti reale intre ele
+            out["mod"] = "case"
+            out["retragere"] = round(3.5 * ret_k, 1)
+            out["spatiu"] = (round(5.0 * sp_k, 1), round(11.0 * sp_k, 1))
+        elif out["mod"] in ("case", "gta"):
+            s0, s1 = out.get("spatiu", (6.0, 12.0))
+            out["spatiu"] = (round(s0 * sp_k, 1), round(s1 * sp_k, 1))
+            out["retragere"] = round(out.get("retragere", 5.0) * ret_k, 1)
+        else:
+            out["alei"] = min(0.85, out.get("alei", 0.2) * sp_k)
+    emin = m.get("etaje_min")
+    emax = m.get("etaje_max")
+    if (emin is not None or emax is not None) and "etaje" in out:
+        lo0, hi0 = out["etaje"]
+        lo = max(1, int(emin)) if emin not in (None, "") else lo0
+        hi = max(lo, int(emax)) if emax not in (None, "") else max(lo, hi0)
+        out["etaje"] = (lo, hi)
+    return out
 
 
 def rect(c, t, n, w, d):
@@ -120,6 +219,50 @@ def fill_block(poly, Z, rng, tex, avoid=None, edges_on=None, heights=None):
         ring = list(zip(edges_on, edges_on[1:] + edges_on[:1]))
         edges = [(a, b) for a, b in edges
                  if min(seg_dist(G.mul(G.add(a, b), 0.5), p, q) for p, q in ring) < 1.5]
+    if Z.get("mod") == "gta":
+        # Umplere cu cladiri REALE extrase din GTA V (fara cutii procedurale!)
+        pool_map = _load_gta_pool()
+        cands = [item for cat in Z.get("cats", ["midrise"]) for item in pool_map.get(cat, [])]
+        if not cands:
+            return []
+        setback = Z.get("retragere", 3.0)
+        placed = []
+        for a, b in edges:
+            L = G.length(G.sub(b, a))
+            if L < 8.0:
+                continue
+            t = G.norm(G.sub(b, a))
+            n = G.left(t)
+            u = rng.uniform(1.0, 3.0)
+            while u < L - 6.0:
+                rem = L - u
+                # Incearca pana la 10 cladiri reale GTA care incap in spatiul ramas
+                fit = None
+                for _ in range(10):
+                    cand = rng.choice(cands)
+                    ww, dd = cand["w"], cand["d"]
+                    if ww > rem:
+                        continue
+                    c = G.add(G.add(a, G.mul(t, u + ww / 2)), G.mul(n, setback + dd / 2))
+                    R = rect(c, t, n, ww, dd)
+                    R_chk = rect(c, t, n, ww + 1.4, dd + 1.4)
+                    if (all(in_shrink(pt) for pt in R) and not any(overlap(R_chk, o["R"]) for o in placed)
+                            and not (avoid and avoid(R))):
+                        fit = (cand, c, R)
+                        break
+                if fit is None:
+                    u += 3.0
+                    continue
+                cand, c, R = fit
+                skip_p = float(Z.get("skip_prob", 0.0))
+                if skip_p > 0.0 and rng.random() < skip_p:
+                    u += cand["w"] * 0.6 + rng.uniform(*Z.get("spatiu", (3.0, 7.0)))
+                    continue
+                p = {"tip": "gta", "m": cand["m"], "w": cand["w"], "d": cand["d"], "h": cand["h"],
+                     "etaje": max(1, int(round(cand["h"] / 3.5))), "comercial": True}
+                placed.append({"c": c, "t": t, "n": n, "w": cand["w"], "d": cand["d"], "R": R, "p": p})
+                u += cand["w"] + rng.uniform(*Z.get("spatiu", (2.5, 6.5)))
+        return placed
     rand = Z["mod"] == "rand"
     setback = 0.3 if rand else Z["retragere"]
     base = rng.randint(*Z["etaje"])
@@ -147,7 +290,10 @@ def fill_block(poly, Z, rng, tex, avoid=None, edges_on=None, heights=None):
                         break
                     c = G.add(G.add(a, G.mul(t, u + ww / 2)), G.mul(n, setback + dd / 2))
                     R = rect(c, t, n, ww, dd)
-                    if (all(in_shrink(pt) for pt in R) and not any(overlap(R, o["R"]) for o in placed)
+                    # Pentru cladiri izolate (case, vile, etc.): rezervam spatiu si pentru prispa/veranda din fata
+                    # si margini laterale ca sa nu se infiga veranda in casa vecina
+                    R_chk = R if rand else rect(G.sub(c, G.mul(n, 0.9)), t, n, ww + 2.2, dd + 2.2)
+                    if (all(in_shrink(pt) for pt in R) and not any(overlap(R_chk, o["R"]) for o in placed)
                             and not (avoid and avoid(R))):
                         fit = (ww, dd, c, R)
                         break
@@ -157,8 +303,22 @@ def fill_block(poly, Z, rng, tex, avoid=None, edges_on=None, heights=None):
                 u += 0.5
                 continue
             ww, dd, c, R = fit
+            skip_p = float(Z.get("skip_prob", 0.0))
+            if skip_p > 0.0 and rng.random() < skip_p:
+                u += ww * 0.6 + rng.uniform(*Z.get("spatiu", (6.0, 12.0)))
+                continue
             tip = rng.choice(Z["tipuri"])
-            floors = min(max(base + rng.choice((-1, 0, 0, 1)), Z["etaje"][0]), Z["etaje"][1])
+            lo_f, hi_f = Z["etaje"]
+            if tip in ("magazin", "hala"):
+                floors = 1
+            elif tip in ("casa", "vila"):
+                floors = rng.randint(max(1, min(lo_f, 2)), max(1, min(hi_f, 2)))
+            elif hi_f > lo_f:
+                # variatie reala de inaltime in acelasi cvartal (nu toate cladirile taiate la linie)
+                floors = int(round(rng.triangular(lo_f, hi_f, lo_f + (hi_f - lo_f) * 0.42)))
+                floors = min(max(floors, lo_f), hi_f)
+            else:
+                floors = lo_f
             p = {"tip": tip, "latime": round(ww, 2), "adancime": round(dd, 2), "etaje": floors,
                  "inaltime": round(rng.uniform(*Z.get("inaltime", (3.0, 3.0))), 2) if rand else (heights or {}).get(tip, 3.0),
                  "acoperis": "plat" if rand else "auto", "interior": False,
@@ -191,8 +351,8 @@ def custom_rects(plan):
         ang = math.radians(float(k.get("r", -90.0)))
         nn = (-math.cos(ang), -math.sin(ang))
         tt = G.right(nn)
-        if k.get("tip") == "gta":
-            w, d = float(k.get("w", 12.0)), float(k.get("d", 12.0))
+        if k.get("tip") in ("gta", "custom_mesh"):
+            w, d = float(k.get("w", 14.0)), float(k.get("d", 14.0))
         else:
             q = k.get("p", {})
             tip = q.get("tip") if q.get("tip") in DEFAULT_SIZE else "bloc"
@@ -217,6 +377,17 @@ def inner_roads(A, poly):
             continue
         if any(inside(p) for p in pts):
             out.append((pts, r["W"]))
+    for J in A["junctions"].values():
+        if J.get("nivel") != "sol":
+            continue
+        jx, jy = J["x"], J["y"]
+        if jx < x0 - 20.0 or jx > x1 + 20.0 or jy < y0 - 20.0 or jy > y1 + 20.0:
+            continue
+        jpts = list(J["asfalt"]) + [p for w in J["trotuare"] for p in w["poligon"]]
+        if not inside((jx, jy)) and not any(inside(p) for p in jpts):
+            continue
+        jr = max((math.hypot(p[0] - jx, p[1] - jy) for p in jpts), default=10.0) + 0.5
+        out.append(([(jx, jy), (jx + 0.01, jy)], jr))
     return out
 
 
@@ -265,8 +436,9 @@ def preview(plan, A):
                 c, n, p = b["c"], b["n"], b["p"]
                 rows.append({"R": [[round(x, 1), round(y, 1)] for x, y in b["R"]], "x": round(c[0], 1),
                              "y": round(c[1], 1), "r": round(math.degrees(math.atan2(-n[1], -n[0])), 1), "tip": p["tip"],
+                             "m": p.get("m"), "h": p.get("h"),
                              "w": round(b["w"], 1), "d": round(b["d"], 1), "etaje": p["etaje"],
-                             "comercial": bool(p["comercial"])})
+                             "comercial": bool(p.get("comercial"))})
             _CACHE[key] = rows
         for row in _CACHE[key]:
             out.append(dict(row, sters=any(G.inside(pt, row["R"]) for pt in removed)))
@@ -279,15 +451,15 @@ def preview(plan, A):
         areas = [A["suprafete"][i] for i in block.get("suprafete", [])]
         for sf in areas:
             Zs = ZONES.get(sf["tip"], ZONES["gol"])
-            if Zs["mod"] in ("rand", "case"):
+            if Zs["mod"] in ("rand", "case", "gta"):
                 sp = [tuple(p) for p in sf["poligon"]]
                 run(json.dumps(["s", block["id"], sf["tip"], sp, poly]), sp, Zs,
                     lambda sf=sf, bid=block["id"]: random.Random(seed * 7919 + bid * 31 + len(sf["poligon"])),
                     lambda: avoid_for([]), poly)
-        if not block["valid"] or Z["mod"] not in ("rand", "case"):
+        if not block["valid"] or Z["mod"] not in ("rand", "case", "gta"):
             continue
         inner = inner_roads(A, poly)
         holes = [a["poligon"] for a in areas]
-        run(json.dumps(["b", block["id"], block["zona"], poly, holes, inner]), poly, Z,
+        run(json.dumps(["b", block["id"], block["zona"], block.get("marcaj"), poly, holes, inner], sort_keys=True), poly, Z,
             lambda bid=block["id"]: random.Random(seed * 1000 + bid), lambda: avoid_for(holes, inner))
     return out
