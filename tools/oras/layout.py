@@ -61,7 +61,7 @@ ZONES = {
                    "sol": "trotuar", "copaci": 0.6},
     "gta_urban": {"mod": "gta", "cats": ["midrise", "lowrise", "shop"], "retragere": 2.5, "spatiu": (2.5, 6.5),
                   "sol": "trotuar", "copaci": 0.8},
-    "gta_suburbie": {"mod": "gta", "cats": ["house", "lowrise", "garage"], "retragere": 4.5, "spatiu": (4.0, 9.5),
+    "gta_suburbie": {"mod": "gta", "cats": ["house", "lowrise"], "retragere": 4.5, "spatiu": (4.0, 9.5),
                      "sol": "iarba", "copaci": 1.6},
     "gta_comercial": {"mod": "gta", "cats": ["shop", "lowrise", "midrise"], "retragere": 2.0, "spatiu": (2.0, 5.5),
                       "sol": "trotuar", "copaci": 0.6},

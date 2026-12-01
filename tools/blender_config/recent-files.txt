@@ -1,3 +1,6 @@
+C:\Users\40727\Desktop\3d\dayz_map-main\custom_buildings\landmarks\hotel_sunset_view.blend
+C:\Users\40727\Desktop\3d\dayz_map-main\output\orase\vice_bay_mountain.blend
+C:\Users\40727\Desktop\3d\dayz_map-main\output\orase\vice_bay.blend
 C:\Users\40727\Desktop\3d\dayz_map-main\output\orase\vice_coast_final_chunks\chunk_3_1.blend
 C:\Users\40727\Desktop\3d\dayz_map-main\output\orase\vice_coast_final_chunks\chunk_0_0.blend
 C:\Users\40727\Desktop\3d\dayz_map-main\output\orase\vice_coast_final.blend

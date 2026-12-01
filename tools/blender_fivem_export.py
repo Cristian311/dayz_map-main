@@ -601,6 +601,39 @@ class Materials:
     def convert(self, mat):
         if mat.sollum_type != "sollumz_material_shader":
             color = base_color(mat)
+            # Detecteaza materiale neon / emissive din Principled BSDF -> shader GTA V emissive.sps!
+            emit_str = 0.0
+            emit_col = None
+            if mat.use_nodes and mat.node_tree:
+                for nd in mat.node_tree.nodes:
+                    if nd.type == "BSDF_PRINCIPLED":
+                        es = nd.inputs.get("Emission Strength")
+                        ec = nd.inputs.get("Emission Color")
+                        if es is not None and float(es.default_value) > 0.5:
+                            emit_str = float(es.default_value)
+                            if ec is not None:
+                                emit_col = tuple(ec.default_value[:4])
+                        break
+            if emit_str > 0.5:
+                try:
+                    new = self.sz.sm.create_shader("emissive.sps")
+                    new.name = mat.name + "_em"
+                    diff = new.node_tree.nodes.get("DiffuseSampler") if new.node_tree else None
+                    if diff is not None:
+                        diff.image = self.color_image(emit_col or color or (1.0, 1.0, 1.0, 1.0))
+                    # Seteaza intensitatea luminii neon in GTA V (emissive_multiplier)
+                    sp = getattr(new, "shader_properties", None)
+                    if sp is not None and hasattr(sp, "emissive_multiplier"):
+                        sp.emissive_multiplier = min(16.0, max(2.5, emit_str))
+                    for nd in (new.node_tree.nodes if new.node_tree else ()):
+                        if hasattr(nd, "emissive_multiplier"):
+                            nd.emissive_multiplier = min(16.0, max(2.5, emit_str))
+                    mat = new
+                    self.prepare_textures(mat)
+                    return mat
+                except Exception as error:
+                    self.warnings.append(f"emissive.sps pentru {mat.name} a esuat ({error}); incerc auto_convert")
+
             holder = bpy.data.objects.new("_material", bpy.data.meshes.new("_material"))
             bpy.context.scene.collection.objects.link(holder)
             holder.data.materials.append(mat)

@@ -1242,8 +1242,8 @@ def main():
             obj["fivem_fara_coliziune"] = True
         return obj
 
-    # ---- helperi pentru executia paralela pe 6 procese Blender (strazi si cvartale)
-    n_workers = min(6, max(1, (os.cpu_count() or 4) - 1))
+    # ---- helperi pentru executia paralela pe multi-core (pana la 8 procese Blender: strazi + cvartale)
+    n_workers = min(8, max(2, (os.cpu_count() or 6) - 2))
     can_parallel = (not worker_mode and n_workers >= 2 and bool(bpy.app.binary_path))
 
     def _save_worker_shard(extra_meta=None):
@@ -1318,7 +1318,7 @@ def main():
                 bpy.app.binary_path, "-b", "-P", str(Path(__file__).resolve()), "--",
                 "--plan", str(path), "--out", str(a.out), "--seed", str(seed), "--texturi", str(tex),
                 flag, str(spec_p), "--shard-out", str(blend_p), "--shard-meta", str(meta_p),
-            ]
+            ] + (["--draft"] if a.draft else [])
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  encoding="utf-8", errors="replace", creationflags=no_win)
             procs.append(p)
@@ -1657,9 +1657,9 @@ def main():
             jx, jy = J["x"], J["y"]
             if jx < x0 - 20.0 or jx > x1 + 20.0 or jy < y0 - 20.0 or jy > y1 + 20.0:
                 continue
-            jpts = list(J["asfalt"]) + [p for w in J["trotuare"] for p in w["poligon"]]
-            if not G.inside((jx, jy), poly) and not any(G.inside(p, poly) for p in jpts):
+            if not G.inside((jx, jy), poly):
                 continue
+            jpts = list(J["asfalt"]) + [p for w in J["trotuare"] for p in w["poligon"]]
             jr = max((math.hypot(p[0] - jx, p[1] - jy) for p in jpts), default=10.0) + 0.5
             out.append(([(jx, jy), (jx + 0.01, jy)], jr))
             for arm in J.get("brate", []):
@@ -1694,6 +1694,111 @@ def main():
                 cut_faces(obj, lambda x, y: in_water(x, y) or corridor(x, y, ground(x, y), False))
         return obj
 
+    def build_building_yards(placed, poly, Z, tag_id):
+        """Construieste intr-un singur mesh per cvartal:
+        - alei / carari pavate de la usa fiecarei cladiri pana la trotuarul strazii
+        - terasa / trotuar perimetral (0.85 m) in jurul casei
+        - garduri joase de curte (0.85 m) pe laterale si spate la case/vile (cu fata deschisa la strada)."""
+        if not placed or Z.get("sol") != "iarba":
+            return
+        ym = gen["Mesh"](materials)
+        n_poly = len(poly)
+
+        def ray_to_edge(p0, dvec, max_dist=14.0):
+            best = None
+            for i in range(n_poly):
+                a, b = poly[i], poly[(i + 1) % n_poly]
+                t = G.line_hit(p0, dvec, a, G.sub(b, a))
+                if t is None or t < 0.2 or t > max_dist:
+                    continue
+                hp = G.add(p0, G.mul(dvec, t))
+                ab = G.sub(b, a)
+                l2 = ab[0] * ab[0] + ab[1] * ab[1]
+                if l2 < 1e-6:
+                    continue
+                u = ((hp[0] - a[0]) * ab[0] + (hp[1] - a[1]) * ab[1]) / l2
+                if -0.02 <= u <= 1.02:
+                    best = t if best is None else min(best, t)
+            return best
+
+        def add_flat_quad(pts2d, role, dz=0.035):
+            vs = [Vector((p[0], p[1], ground(p[0], p[1]) + ZS + dz)) for p in pts2d]
+            ym.quad(vs[0], vs[1], vs[2], vs[3], role)
+
+        def add_fence_seg(p0, p1, h=0.85, thick=0.22):
+            seg = G.sub(p1, p0)
+            L = G.length(seg)
+            if L < 1.2:
+                return
+            t = (seg[0] / L, seg[1] / L)
+            n = (-t[1] * (thick * 0.5), t[0] * (thick * 0.5))
+            z0 = ground(p0[0], p0[1]) + ZS - 0.10
+            z1 = ground(p1[0], p1[1]) + ZS - 0.10
+            q0 = (p0[0] - n[0], p0[1] - n[1])
+            q1 = (p1[0] - n[0], p1[1] - n[1])
+            q2 = (p1[0] + n[0], p1[1] + n[1])
+            q3 = (p0[0] + n[0], p0[1] + n[1])
+            b0, b1, b2, b3 = Vector((*q0, z0)), Vector((*q1, z1)), Vector((*q2, z1)), Vector((*q3, z0))
+            t0, t1, t2, t3 = Vector((*q0, z0 + h)), Vector((*q1, z1 + h)), Vector((*q2, z1 + h)), Vector((*q3, z0 + h))
+            ym.quad(b0, b1, t1, t0, "soclu")
+            ym.quad(b2, b3, t3, t2, "soclu")
+            ym.quad(b3, b0, t0, t3, "soclu")
+            ym.quad(b1, b2, t2, t1, "soclu")
+            ym.quad(t0, t1, t2, t3, "bordura")
+
+        for b in placed:
+            c = b["c"]
+            n_in = b["n"]                       # spre interiorul cvartalului
+            n_out = (-n_in[0], -n_in[1])        # spre strada din fata
+            t_side = (-n_in[1], n_in[0])        # paralel cu fatada
+            hw = b["w"] * 0.5
+            hd = b["d"] * 0.5
+            b_tip = (b.get("p") or {}).get("tip", "")
+            is_house = b_tip in ("casa", "vila", "gta") and b["w"] <= 20.0
+
+            # 1. Trotuar / terasa perimetrala de 0.85 m in jurul cladirii
+            pad = 0.85
+            p_fl = G.add(G.add(c, G.mul(n_out, hd + pad)), G.mul(t_side, -(hw + pad)))
+            p_fr = G.add(G.add(c, G.mul(n_out, hd + pad)), G.mul(t_side,  (hw + pad)))
+            p_br = G.add(G.add(c, G.mul(n_in,  hd + pad)), G.mul(t_side,  (hw + pad)))
+            p_bl = G.add(G.add(c, G.mul(n_in,  hd + pad)), G.mul(t_side, -(hw + pad)))
+            if all(G.inside(pt, poly) for pt in (p_fl, p_fr, p_br, p_bl)):
+                add_flat_quad((p_fl, p_fr, p_br, p_bl), "trotuar", dz=0.032)
+
+            # 2. Alee / carare pavata de la usa din fata pana la trotuarul strazii
+            door = G.add(c, G.mul(n_out, hd + 0.4))
+            dist_st = ray_to_edge(door, n_out, max_dist=14.0)
+            if dist_st is not None and dist_st >= 0.6:
+                reach = dist_st + 0.45
+                ww = 1.05 if is_house else 1.75  # jumatate de latime -> 2.1m case, 3.5m hoteluri/blocuri
+                w0 = G.add(door, G.mul(t_side, -ww))
+                w1 = G.add(door, G.mul(t_side,  ww))
+                w2 = G.add(G.add(door, G.mul(n_out, reach)), G.mul(t_side,  ww))
+                w3 = G.add(G.add(door, G.mul(n_out, reach)), G.mul(t_side, -ww))
+                add_flat_quad((w0, w1, w2, w3), "trotuar", dz=0.038)
+
+            # 3. Gard jos de curte (0.85 m) pe stanga, dreapta si spate la case / vile
+            if is_house:
+                yw = hw + 2.4
+                yb = hd + 2.6
+                yf = hd + 0.5
+                fl = G.add(G.add(c, G.mul(n_out, yf)), G.mul(t_side, -yw))
+                fr = G.add(G.add(c, G.mul(n_out, yf)), G.mul(t_side,  yw))
+                br = G.add(G.add(c, G.mul(n_in,  yb)), G.mul(t_side,  yw))
+                bl = G.add(G.add(c, G.mul(n_in,  yb)), G.mul(t_side, -yw))
+                if G.inside(fl, poly) and G.inside(bl, poly):
+                    add_fence_seg(fl, bl)
+                if G.inside(fr, poly) and G.inside(br, poly):
+                    add_fence_seg(fr, br)
+                if G.inside(bl, poly) and G.inside(br, poly):
+                    add_fence_seg(bl, br)
+
+        if ym.faces:
+            yobj = ym.to_object(f"curti_{tag_id}")
+            yobj["harta_tip"] = "curte"
+            yobj["fivem_lod"] = 250.0
+            colls["Cvartale"].objects.link(yobj)
+
     def fill_zone(poly, Z, brng, avoid, edges_on=None, lines=()):
         placed = fill_block(poly, Z, brng, tex, avoid, edges_on)
         if removed:
@@ -1702,6 +1807,8 @@ def main():
             scatter_trees(colls["Vegetatie si mobilier"], poly, placed, Z["copaci"], brng, ground_zs, lines)
         for b in placed:
             place_building(b)
+        if not a.draft:
+            build_building_yards(placed, poly, Z, tag.get("label") or f"z{len(foot)}")
 
     def build_area(sf, block, brng, with_plate=True):
         """O suprafata desenata in cvartal: placa ei si ce e pe ea (un cvartal intreg are deja placa)."""
@@ -1890,10 +1997,9 @@ def main():
         else:
             todo_blocks.append((bi, block, poly, parts))
 
-    # Cvartalele raman inline (impart biblioteca de props GTA in RAM fara overhead de .blend append);
-    # strazile + indexarea spatiala street() + exportul Sollumz/conversia ruleaza pe 6 core-uri.
+    # Cvartalele ruleaza paralel pe pana la 8 procese Blender (echilibrate dupa arie), ca si strazile + exportul!
     blocks_done_parallel = False
-    if False and can_parallel and len(todo_blocks) >= 6:
+    if can_parallel and len(todo_blocks) >= 4:
         for _bi, block, _poly, _parts in todo_blocks:
             drop(by_unit.pop(f"block:{block['id']}", []))
         # Echilibrare dupa arie (cele mai mari cvartale pe procese diferite)
@@ -1905,9 +2011,11 @@ def main():
             b_shards[slot].append(block["id"])
             loads[slot] += max(block["arie"], 1.0)
         b_shards = [s for s in b_shards if s]
+        progress(0.15, f"cvartale ({len(todo_blocks)} buc) pe {len(b_shards)} procese")
         ok_b, b_outs, b_tmp = _run_parallel_shards("--only-blocks", b_shards, f"cvartale ({len(todo_blocks)} buc)")
         if ok_b:
-            for bp, mp in b_outs:
+            for si, (bp, mp) in enumerate(b_outs):
+                progress(0.60 + 0.14 * (si + 1) / max(len(b_outs), 1), f"unesc cvartale {si + 1}/{len(b_outs)}")
                 mdata = _append_shard(bp, mp)
                 units.update(mdata.get("units") or {})
                 stats["refacute"] += int((mdata.get("stats") or {}).get("refacute", 0))
@@ -2246,7 +2354,8 @@ def main():
         biom_grid = np.where(in_b, B[np.clip(fj, 0, bny - 1), np.clip(fi, 0, bnx - 1)], 0)
         # celulele ocean (0) devin wet; extindem malul lin 40 m sub apa (10 celule x 4 m) si il coboram domol
         # pe 56 m pe uscat (14 celule x 4 m) cu curba smoothstep -> plaja & tarm natural, ZERO faleza abrupta!
-        ocean_mask = (biom_grid == 0)
+        # Niciodata nu facem gaura de ocean in interiorul unui cvartal / sub o strada de la sol
+        ocean_mask = (biom_grid == 0) & (~city)
         land_mask = ~ocean_mask
         # distanta in celule de la ocean spre interiorul uscatului (0..14)
         d_in = np.where(ocean_mask, 0, 15).astype(np.float32)
@@ -2262,16 +2371,22 @@ def main():
             d_out = np.minimum(d_out, nb + 1.0)
         coast_ext = d_out <= 10.0
         wet |= ~coast_ext
-        # panta lina pe uscat (0..56 m de la mal): smoothstep de la nivelul marii (sea + 0.15) la Zt
-        t_in = np.clip(d_in / 14.0, 0.0, 1.0)
+        # panta lina pe uscat (0..28 m de la mal): smoothstep de la sea + 0.8 m la Zt ca plaja sa stea
+        # MEREU uscata deasupra valurilor oceanului din GTA V (nu scufundata sub apa!)
+        t_in = np.clip(d_in / 7.0, 0.0, 1.0)
         t_in = t_in * t_in * (3.0 - 2.0 * t_in)
-        land_slope = (sea + 0.15) * (1.0 - t_in) + Zt * t_in
-        Zt = np.where((~city) & land_mask & (d_in < 14.0), np.minimum(Zt, land_slope), Zt)
-        # fund marin lin sub apa (0..40 m in larg): coboara domol de la sea la sea - 5.5 m
+        land_slope = (sea + 0.80) * (1.0 - t_in) + Zt * t_in
+        Zt = np.where((~city) & land_mask & (d_in < 7.0), np.minimum(Zt, land_slope), Zt)
+        # celulele de plaja (biom == 2) la >= 8 m de apa raman deasupra valurilor (min sea + 2.2 m)
+        beach_dry = (biom_grid == 2) & (d_in >= 2.0) & (~city)
+        Zt = np.where(beach_dry, np.maximum(Zt, sea + 2.2), Zt)
+        # fund marin lin sub apa (0..40 m in larg): coboara domol de la sea la sea - 5.5 m;
+        # setam TOATE celulele ocean_mask (inclusiv dincolo de coast_ext) la sea - 5.5 ca netezirea 3x3
+        # sa nu mai traga marginea fundului marin in sus spre z=0 (fara "perete zig-zag" in apa!)
         t_out = np.clip(d_out / 10.0, 0.0, 1.0)
         t_out = t_out * t_out * (3.0 - 2.0 * t_out)
-        sea_bed = (sea + 0.10) * (1.0 - t_out) + (sea - 5.5) * t_out
-        Zt = np.where(ocean_mask & coast_ext, sea_bed, Zt)
+        sea_bed = (sea + 0.10) * (1.0 - t_out) + (sea - 14.0) * t_out
+        Zt = np.where(ocean_mask, sea_bed, Zt)
         # 4 treceri de netezire 3x3 strict pe banda de coasta (fara sa miste strazile!) -> zero trepte
         coast_band = (~city) & coast_ext & (d_in < 15.0)
         for _ in range(4):
@@ -2301,7 +2416,7 @@ def main():
             return [obj] if obj else []
         xs = [v.co.x for v in obj.data.vertices]
         ys = [v.co.y for v in obj.data.vertices]
-        if (max(xs) - min(xs)) <= size * 1.15 and (max(ys) - min(ys)) <= size * 1.15:
+        if (max(xs) - min(xs)) <= size * 1.15 and (max(ys) - min(ys)) <= size * 1.15 and len(obj.data.polygons) <= 12000:
             return [obj]
         me = obj.data
         buckets = {}
@@ -2364,6 +2479,14 @@ def main():
         bpy.data.meshes.remove(me, do_unlink=True)
         return out
 
+    # Imparte automat orice cvartal / parc mare (ex. padurea/muntele de 600 m) in dale de 160x160 m
+    # ca niciun .ydr sa nu depaseasca limita de 16 MiB virtual memory in FiveM (zero 'Oversized asset'!)
+    for _cobj in list(colls["Cvartale"].objects):
+        if _cobj.type == "MESH" and _cobj.data and (
+            len(_cobj.data.polygons) > 8000 or max(_cobj.dimensions.x, _cobj.dimensions.y) > 180.0
+        ):
+            split_chunks(_cobj, "Cvartale", size=160.0)
+
     # Terenul spart automat in dale de 224x224 m (56 celule x 4 m) cu noduri comune pe margini -> zero crapaturi,
     # streaming rapid in FiveM si editabil pe bucati!
     TILE_CELLS = 56
@@ -2394,7 +2517,8 @@ def main():
                     ter["fivem_lod"] = 1500.0
                     paint_blend(ter)
     biom_sig = hashlib.sha1(biom_grid.tobytes()).hexdigest() if biom_grid is not None else ""
-    unit("terrain", (zt_sig, biom_sig, hashlib.sha1(wet.tobytes() + hole.tobytes() + in_beach_grid.tobytes()).hexdigest(), x0, y0, s, nx, ny, blend_on, TILE_CELLS),
+    zt_final_sig = hashlib.sha1(Zt.astype(np.float32).tobytes()).hexdigest()
+    unit("terrain", (zt_sig, zt_final_sig, biom_sig, hashlib.sha1(wet.tobytes() + hole.tobytes() + in_beach_grid.tobytes()).hexdigest(), x0, y0, s, nx, ny, blend_on, TILE_CELLS, "v3"),
          build_terrain)
 
     progress(0.82, "apa")
